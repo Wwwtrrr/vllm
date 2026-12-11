@@ -400,6 +400,33 @@ def test_unsupported_runtime_fails_explicitly(runtime, path, value, message):
         runtime.validate_leagle_runtime(config)
 
 
+@pytest.mark.parametrize("case", ["matched", "4b_weights", "multimodal", "full"])
+def test_qwen36_moe_eager_checks_text_config_and_checkpoint(runtime, case):
+    config = runtime_config()
+    model = config.model_config
+    model.hf_text_config = model.hf_config
+    model.hf_config = SimpleNamespace(model_type="qwen3_5_moe")
+    model.architecture = "Qwen3_5MoeForConditionalGeneration"
+    model.multimodal_config = SimpleNamespace(language_model_only=True)
+    if case == "matched":
+        runtime.validate_leagle_runtime(config)
+        return
+    if case == "4b_weights":
+        model.hf_text_config.hidden_size *= 2
+        message = "hidden sizes"
+    elif case == "multimodal":
+        model.multimodal_config.language_model_only = False
+        message = "language_model_only"
+    else:
+        model.enforce_eager = False
+        config.compilation_config = SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: True)
+        )
+        message = "requires enforce_eager"
+    with pytest.raises(ValueError, match=message):
+        runtime.validate_leagle_runtime(config)
+
+
 @pytest.mark.parametrize("tp", [1, 2, 4])
 def test_full_target_and_draft_configuration_is_accepted(runtime, tp):
     config = runtime_config()

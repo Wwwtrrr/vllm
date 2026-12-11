@@ -51,8 +51,20 @@ def validate_leagle_runtime(config):
         parallel, "use_sequence_parallel_moe", False
     ):
         raise ValueError("LEAGLE does not support sequence parallel target features")
-    if config.model_config.hf_config.model_type != "qwen3":
-        raise ValueError("LEAGLE currently supports Qwen3 targets only")
+    model_config = config.model_config
+    target = model_config.hf_config
+    if target.model_type == "qwen3_5_moe":
+        if model_config.architecture != "Qwen3_5MoeForConditionalGeneration":
+            raise ValueError("LEAGLE requires the Qwen3.5 MoE generation architecture")
+        if not getattr(model_config.multimodal_config, "language_model_only", False):
+            raise ValueError(
+                "LEAGLE with Qwen3.5 MoE requires language_model_only=True"
+            )
+        if not model_config.enforce_eager:
+            raise ValueError("LEAGLE with Qwen3.5 MoE requires enforce_eager=True")
+        target = model_config.hf_text_config
+    elif target.model_type != "qwen3":
+        raise ValueError("LEAGLE supports Qwen3 and text-only Qwen3.5 MoE targets")
     if config.cache_config.enable_prefix_caching:
         raise ValueError("LEAGLE requires --no-enable-prefix-caching")
     if getattr(config, "kv_transfer_config", None) is not None:
@@ -75,7 +87,6 @@ def validate_leagle_runtime(config):
     if spec.draft_model_config.quantization is not None:
         raise ValueError("LEAGLE draft quantization is not supported")
     decoder = Qwen3Config(**hf.leagle_config["transformer_layer_config"])
-    target = config.model_config.hf_config
     if decoder.hidden_size != target.hidden_size:
         raise ValueError("LEAGLE draft and target hidden sizes must match")
     if decoder.vocab_size != target.vocab_size:
