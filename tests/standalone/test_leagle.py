@@ -400,15 +400,25 @@ def test_unsupported_runtime_fails_explicitly(runtime, path, value, message):
         runtime.validate_leagle_runtime(config)
 
 
-@pytest.mark.parametrize("case", ["matched", "4b_weights", "multimodal", "full"])
-def test_qwen36_moe_eager_checks_text_config_and_checkpoint(runtime, case):
+@pytest.mark.parametrize(
+    "case", ["eager", "decode_full", "4b_weights", "multimodal", "mixed_full"]
+)
+def test_qwen36_moe_checks_text_config_and_decode_graph_mode(runtime, case):
     config = runtime_config()
     model = config.model_config
     model.hf_text_config = model.hf_config
     model.hf_config = SimpleNamespace(model_type="qwen3_5_moe")
     model.architecture = "Qwen3_5MoeForConditionalGeneration"
     model.multimodal_config = SimpleNamespace(language_model_only=True)
-    if case == "matched":
+    if case in ("decode_full", "mixed_full"):
+        model.enforce_eager = False
+        config.compilation_config = SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(
+                name="FULL_DECODE_ONLY" if case == "decode_full" else "FULL",
+                has_full_cudagraphs=lambda: True,
+            )
+        )
+    if case in ("eager", "decode_full"):
         runtime.validate_leagle_runtime(config)
         return
     if case == "4b_weights":
@@ -418,11 +428,7 @@ def test_qwen36_moe_eager_checks_text_config_and_checkpoint(runtime, case):
         model.multimodal_config.language_model_only = False
         message = "language_model_only"
     else:
-        model.enforce_eager = False
-        config.compilation_config = SimpleNamespace(
-            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: True)
-        )
-        message = "requires enforce_eager"
+        message = "requires cudagraph_mode=FULL_DECODE_ONLY"
     with pytest.raises(ValueError, match=message):
         runtime.validate_leagle_runtime(config)
 

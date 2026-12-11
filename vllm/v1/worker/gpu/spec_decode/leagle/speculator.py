@@ -24,14 +24,15 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 def validate_leagle_runtime(config):
     spec = config.speculative_config
     parallel = config.parallel_config
+    model_config = config.model_config
+    compilation = getattr(config, "compilation_config", None)
+    mode = getattr(compilation, "cudagraph_mode", None)
     if not config.use_v2_model_runner:
         raise ValueError("LEAGLE requires Model Runner V2")
-    if config.model_config.enforce_eager:
+    if model_config.enforce_eager:
         if getattr(spec, "enforce_eager", None) is False:
             raise ValueError("LEAGLE draft FULL requires target FULL capture enabled")
     else:
-        compilation = getattr(config, "compilation_config", None)
-        mode = getattr(compilation, "cudagraph_mode", None)
         if mode is None or not mode.has_full_cudagraphs():
             raise ValueError("LEAGLE requires eager execution or a FULL graph mode")
     if any(
@@ -45,13 +46,11 @@ def validate_leagle_runtime(config):
         raise ValueError("LEAGLE currently requires PP=DCP=PCP=1")
     if spec.draft_parallel_config.tensor_parallel_size != parallel.tensor_parallel_size:
         raise ValueError("LEAGLE requires draft TP to equal target TP")
-    compilation = getattr(config, "compilation_config", None)
     passes = getattr(compilation, "pass_config", None)
     if getattr(passes, "enable_sp", False) or getattr(
         parallel, "use_sequence_parallel_moe", False
     ):
         raise ValueError("LEAGLE does not support sequence parallel target features")
-    model_config = config.model_config
     target = model_config.hf_config
     if target.model_type == "qwen3_5_moe":
         if model_config.architecture != "Qwen3_5MoeForConditionalGeneration":
@@ -60,8 +59,11 @@ def validate_leagle_runtime(config):
             raise ValueError(
                 "LEAGLE with Qwen3.5 MoE requires language_model_only=True"
             )
-        if not model_config.enforce_eager:
-            raise ValueError("LEAGLE with Qwen3.5 MoE requires enforce_eager=True")
+        if not model_config.enforce_eager and mode.name != "FULL_DECODE_ONLY":
+            raise ValueError(
+                "LEAGLE with Qwen3.5 MoE requires cudagraph_mode=FULL_DECODE_ONLY "
+                "for graph execution"
+            )
         target = model_config.hf_text_config
     elif target.model_type != "qwen3":
         raise ValueError("LEAGLE supports Qwen3 and text-only Qwen3.5 MoE targets")

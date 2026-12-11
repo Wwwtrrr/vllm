@@ -42,8 +42,8 @@ still uses `LEagleSpeculator`; this does not turn the drafter into a standalone
 language model or enable generic EAGLE3 paged attention. Checkpoint tensor names
 and FULL graph boundaries are unchanged by the single-step interface.
 
-The implementation uses Model Runner V2, PyTorch SDPA, a Qwen3 target,
-equal target/draft TP, PP=DCP=PCP=1, and greedy draft proposals. Target sampling still uses
+The implementation uses Model Runner V2, PyTorch SDPA, equal target/draft TP,
+PP=DCP=PCP=1, and greedy draft proposals. Target sampling still uses
 vLLM's normal verifier/rejection sampler; greedy draft probabilities are one-hot.
 Prefix caching, remote KV transfer, target LoRA, watermarking, quantized drafts,
 parallel drafting and adaptive verification are rejected. Paged draft attention
@@ -100,6 +100,12 @@ Each rollout includes all shared loops, draft KV, output
 normalization, LM head, argmax and vocabulary mapping. Dynamic context lengths
 are device tensors; padding and rejected tail positions remain masked. RoPE
 variants that resize their cache at runtime are rejected for draft FULL.
+
+For Qwen3.6-35B-A3B with a matching LEAGLE checkpoint, use
+`--language-model-only` and
+`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+The hybrid Gated DeltaNet backend captures uniform decode batches. Prefill
+uses the eager path. The draft follows the FULL graph configuration above.
 
 Buffers are allocated before memory profiling. Draft graph managers participate
 in the framework's throwaway profiling/capture lifecycle, use a private graph
