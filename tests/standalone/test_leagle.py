@@ -103,20 +103,34 @@ def test_config_preserves_training_geometry_and_feature_order():
     config = architecture(3, 4, reduced=True, norm=False, window=8)
     converted = copy.deepcopy(config["transformer_layer_config"])
     algos.update_leagle(config, converted)
-    assert converted["leagle_config"] == config
+    assert converted["leagle_config"] == {**config, "loop_mode": "full"}
     assert converted["eagle_aux_hidden_state_layer_ids"] == [0, 1]
     assert converted["architectures"] == ["LEagleDraftModel"]
 
 
 @pytest.mark.parametrize("norm", [True, False])
-def test_public_forward_recurs_with_immutable_logical_depth_caches(norm):
-    model = make_model(architecture(2, 3, norm=norm))
+@pytest.mark.parametrize(
+    "mode,order",
+    [
+        ("full", [("a0", "f0"), ("a1", "f1")] * 3),
+        ("attn", [("a0", "a0", "a0", "f0"), ("a1", "a1", "a1", "f1")]),
+        ("ffn", [("a0", "f0", "f0", "f0"), ("a1", "f1", "f1", "f1")]),
+    ],
+)
+def test_public_forward_recurs_with_immutable_logical_depth_caches(norm, mode, order):
+    model = make_model({**architecture(2, 3, norm=norm), "loop_mode": mode})
     context = torch.randn(1, 5, 16)
     anchor = torch.tensor([[3]])
     positions = torch.arange(5)[None]
     rope = model.rotary_emb(context, positions)
     context_kvs = [
         layer.self_attn.project_context(context, rope) for layer in model.layers
+    ]
+    visits = []
+    handles = [
+        module.register_forward_pre_hook(lambda *_args, name=name: visits.append(name))
+        for index, layer in enumerate(model.layers)
+        for name, module in ((f"a{index}", layer.self_attn), (f"f{index}", layer.mlp))
     ]
     first = model(
         anchor,
@@ -125,6 +139,9 @@ def test_public_forward_recurs_with_immutable_logical_depth_caches(norm):
         context_kvs=context_kvs,
         attention_masks={None: None},
     )
+    for handle in handles:
+        handle.remove()
+    assert visits == [visit for layer_order in order for visit in layer_order]
     token = model.compute_logits(first.hidden_states).argmax(-1)
     snapshot = [(key.clone(), value.clone()) for key, value in first.past_draft_kv]
     second = model(
@@ -135,7 +152,7 @@ def test_public_forward_recurs_with_immutable_logical_depth_caches(norm):
         attention_masks={None: None},
         past_draft_kv=first.past_draft_kv,
     )
-    assert len(second.past_draft_kv) == 6
+    assert len(second.past_draft_kv) == (2 if mode == "ffn" else 6)
     for before, original, updated in zip(
         snapshot, first.past_draft_kv, second.past_draft_kv
     ):
@@ -171,19 +188,22 @@ def test_saved_speculators_config_selects_leagle_without_mutating_checkpoint(
     )
     source = architecture()
     source.update(
+        loop_mode="ffn",
         speculators_model_type="leagle",
         speculators_config={
             "verifier": {"name_or_path": "target"},
-            "proposal_methods": [{"speculative_tokens": 7}],
+            "proposal_methods": [{"speculative_tokens": 15}],
         },
     )
     before = copy.deepcopy(source)
     flattened = module.SpeculatorsConfig.extract_transformers_pre_trained_config(source)
     assert source == before
     speculative = module.SpeculatorsConfig.extract_vllm_speculative_config(source)
-    assert speculative == {"method": "leagle", "num_speculative_tokens": 7}
+    assert speculative == {"method": "leagle", "num_speculative_tokens": 15}
     hf = module.SpeculatorsConfig(**flattened)
     assert hf.leagle_config["num_loops"] == 2
+    assert hf.leagle_config["loop_mode"] == "ffn"
+    assert hf.leagle_trained_speculative_tokens == 15
     assert hf.eagle_aux_hidden_state_layer_ids == [0, 1]
 
 
@@ -192,6 +212,9 @@ def test_saved_speculators_config_selects_leagle_without_mutating_checkpoint(
     [
         ("num_loops", 0),
         ("num_loops", True),
+        ("loop_mode", "mlp"),
+        ("latent_rollout", True),
+        ("latent_feedback", "projection"),
         ("draft_vocab_size", 0),
         ("aux_hidden_state_layer_ids", []),
         ("aux_hidden_state_layer_ids", [1, 1]),
@@ -816,12 +839,14 @@ def test_full_draft_workspace_is_profiled_without_target_kv(runtime):
 
 
 @pytest.mark.parametrize(
-    "layers,loops,norm,window,reduced",
+    "layers,loops,norm,window,reduced,loop_mode,steps",
     [
-        (1, 1, True, None, False),
-        (1, 4, False, None, False),
-        (2, 2, True, 4, True),
-        (4, 1, False, None, True),
+        (1, 1, True, None, False, "full", 7),
+        (1, 4, False, None, False, "full", 7),
+        (2, 2, True, 4, True, "full", 7),
+        (4, 1, False, None, True, "full", 7),
+        (2, 2, False, 4, True, "attn", 15),
+        (2, 2, True, None, False, "ffn", 15),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -834,7 +859,16 @@ def test_full_draft_workspace_is_profiled_without_target_kv(runtime):
     ],
 )
 def test_logits_match_real_training_code(
-    layers, loops, norm, window, reduced, dtype, candidate, monkeypatch
+    layers,
+    loops,
+    norm,
+    window,
+    reduced,
+    loop_mode,
+    steps,
+    dtype,
+    candidate,
+    monkeypatch,
 ):
     training_root = os.environ.get("LEAGLE_TRAINING_ROOT")
     if not training_root:
@@ -861,6 +895,7 @@ def test_logits_match_real_training_code(
 
     reload_schemas()
     config = architecture(layers, loops, reduced, norm, window)
+    config["loop_mode"] = loop_mode
     if candidate is True or candidate == "low_rank":
         config.update(
             candidate_head=True,
@@ -876,7 +911,7 @@ def test_logits_match_real_training_code(
             speculators_config=SpeculatorsConfig(
                 algorithm="leagle",
                 default_proposal_method="greedy",
-                proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=7)],
+                proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=steps)],
                 verifier=VerifierConfig(
                     name_or_path=None, architectures=["Qwen3ForCausalLM"]
                 ),
@@ -896,10 +931,11 @@ def test_logits_match_real_training_code(
     algos.update_leagle(saved_config, converted)
     inference = make_model(converted["leagle_config"])
     inference.load_weights(training.state_dict().items())
+    assert converted["leagle_trained_speculative_tokens"] == steps
     training.to(dtype=dtype)
     inference.to(dtype=dtype)
     features, anchor = torch.randn(1, 9, 32, dtype=dtype), torch.tensor([[5]])
-    expected, logits = training.propose(features, anchor, num_tokens=7)
+    expected, logits = training.propose(features, anchor, num_tokens=steps)
     actual_logits = []
     original_select = inference.select_greedy_token
 
@@ -908,7 +944,9 @@ def test_logits_match_real_training_code(
         return original_select(hidden)
 
     inference.select_greedy_token = record_selection
-    actual = inference.propose_context(inference.project_context(features), anchor, 7)
+    actual = inference.propose_context(
+        inference.project_context(features), anchor, steps
+    )
     torch.testing.assert_close(actual, expected)
     tolerance = {"atol": 2e-6, "rtol": 2e-5} if dtype == torch.float32 else {}
     torch.testing.assert_close(torch.cat(actual_logits, 1), logits, **tolerance)
@@ -916,7 +954,19 @@ def test_logits_match_real_training_code(
     actual_logits.clear()
     padded = torch.randn(1, 16, 16, dtype=dtype) * 100
     padded[:, :9] = inference.project_context(features)
-    actual = inference.propose_static(padded, torch.tensor([9]), anchor, 7)
+    lengths = torch.tensor([9])
+    actual = inference.propose_static(padded, lengths, anchor, steps)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.cat(actual_logits, 1), logits, **tolerance)
+    # FFN repeats must not allocate draft KV. Attention repeats must each
+    # preserve their own KV history in the reused static workspace.
+    actual_logits.clear()
+    workspace = inference.allocate_static_kv(1, 16, steps, dtype=dtype, device="cpu")
+    assert len(workspace.draft) == training.config.attention_depth
+    context_kvs = inference.prepare_context_kv(padded, torch.arange(16)[None])
+    actual = inference.propose_cached(
+        padded[:, 8:9], context_kvs, lengths, anchor, steps, workspace
+    )
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.cat(actual_logits, 1), logits, **tolerance)
 

@@ -168,7 +168,7 @@ class LEagleStaticKV:
                 torch.zeros(*shape, tokens, attn.head_dim, device=device, dtype=dtype)
                 for _ in range(2)
             )
-            for _ in range(len(model.layers) * model.num_loops)
+            for _ in range(model.attention_depth)
         )
         attention = tuple(
             tuple(
@@ -309,7 +309,7 @@ class LEagleAttention(nn.Module):
 
 
 class LEagleDecoderLayer(nn.Module):
-    def __init__(self, config: Qwen3Config, layer_idx: int, tp=None):
+    def __init__(self, config: Qwen3Config, layer_idx: int, tp=None, *, ffn_loops=1):
         super().__init__()
         tp = tp or LEagleTP()
         self.self_attn = LEagleAttention(config, layer_idx, tp)
@@ -320,6 +320,7 @@ class LEagleDecoderLayer(nn.Module):
         self.post_attention_layernorm = LEagleRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        self.ffn_loops = ffn_loops
         self.register_buffer("_gate_up_weight", None, persistent=False)
 
     def forward(
@@ -327,29 +328,33 @@ class LEagleDecoderLayer(nn.Module):
         hidden,
         context_kv,
         position_embeddings,
-        past_kv,
+        past_kvs,
         mask,
         static_kv=None,
         draft_step=0,
     ):
-        output, present = self.self_attn(
-            self.input_layernorm(hidden),
-            context_kv,
-            position_embeddings,
-            past_kv,
-            mask,
-            static_kv,
-            draft_step,
-        )
-        hidden = hidden + output
-        normalized = self.post_attention_layernorm(hidden)
-        if self._gate_up_weight is None:
-            output = self.mlp(normalized)
-        else:
-            gate, up = F.linear(normalized, self._gate_up_weight).chunk(2, -1)
-            output = self.mlp.down_proj(self.mlp.act_fn(gate) * up)
-        hidden = hidden + output
-        return hidden, present
+        presents = []
+        for repeat, past in enumerate(past_kvs):
+            output, present = self.self_attn(
+                self.input_layernorm(hidden),
+                context_kv,
+                position_embeddings,
+                past,
+                mask,
+                None if static_kv is None else (static_kv[0][repeat], static_kv[1]),
+                draft_step,
+            )
+            hidden = hidden + output
+            presents.append(present)
+        for _ in range(self.ffn_loops):
+            normalized = self.post_attention_layernorm(hidden)
+            if self._gate_up_weight is None:
+                output = self.mlp(normalized)
+            else:
+                gate, up = F.linear(normalized, self._gate_up_weight).chunk(2, -1)
+                output = self.mlp.down_proj(self.mlp.act_fn(gate) * up)
+            hidden = hidden + output
+        return hidden, presents
 
 
 class LEagleDraftModel(nn.Module):
@@ -374,6 +379,12 @@ class LEagleDraftModel(nn.Module):
         decoder = Qwen3Config(**config["transformer_layer_config"])
         self.target_layer_ids = config["aux_hidden_state_layer_ids"]
         self.num_loops = config["num_loops"]
+        self.loop_mode = config.get("loop_mode", "full")
+        if self.loop_mode not in ("full", "attn", "ffn"):
+            raise ValueError(f"Unsupported LEAGLE loop_mode={self.loop_mode!r}")
+        self._stack_loops = self.num_loops if self.loop_mode == "full" else 1
+        self._attention_loops = self.num_loops if self.loop_mode == "attn" else 1
+        ffn_loops = self.num_loops if self.loop_mode == "ffn" else 1
         self.norm_output = config["norm_output"]
         self.draft_vocab_size = config["draft_vocab_size"]
         self.target_vocab_size = decoder.vocab_size
@@ -417,7 +428,7 @@ class LEagleDraftModel(nn.Module):
         self.state_norm = LEagleRMSNorm(width, eps=eps)
         self.input_fc = nn.Linear(2 * width, width, bias=False)
         self.layers = nn.ModuleList(
-            LEagleDecoderLayer(decoder, i, self.tp)
+            LEagleDecoderLayer(decoder, i, self.tp, ffn_loops=ffn_loops)
             for i in range(decoder.num_hidden_layers)
         )
         self.norm = LEagleRMSNorm(width, eps=eps)
@@ -431,6 +442,10 @@ class LEagleDraftModel(nn.Module):
             if self.use_draft_vocab
             else None,
         )
+
+    @property
+    def attention_depth(self) -> int:
+        return len(self.layers) * self._stack_loops * self._attention_loops
 
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
@@ -597,7 +612,7 @@ class LEagleDraftModel(nn.Module):
             attention_masks: SDPA mask per attention window, including None
                 for full attention. Padding and trajectory visibility are
                 supplied by the caller rather than inferred from tensor values.
-            past_draft_kv: Draft K/V per logical (loop, layer), or None on
+            past_draft_kv: Draft K/V per attention call, or None on
                 the first step. Inputs are never modified in place.
             static_kv: Optional mutable inference workspace, separate from
                 the immutable tuple-cache API.
@@ -608,13 +623,12 @@ class LEagleDraftModel(nn.Module):
             and updated draft K/V. Sampling remains the caller's responsibility.
 
         """
-        depth_count = len(self.layers) * self.num_loops
         if len(context_kvs) != len(self.layers):
             raise ValueError("LEAGLE requires one context K/V pair per physical layer")
         if past_draft_kv is None:
-            past_draft_kv = (None,) * depth_count
-        elif len(past_draft_kv) != depth_count:
-            raise ValueError("LEAGLE draft K/V must index every (loop, layer)")
+            past_draft_kv = (None,) * self.attention_depth
+        elif len(past_draft_kv) != self.attention_depth:
+            raise ValueError("LEAGLE requires one draft K/V pair per attention call")
         hidden = self.input_fc(
             torch.cat(
                 (
@@ -626,21 +640,21 @@ class LEagleDraftModel(nn.Module):
         )
         rope = self.rotary_emb(hidden, positions)
         next_kv = []
-        for loop in range(self.num_loops):
+        for _ in range(self._stack_loops):
             for index, layer in enumerate(self.layers):
-                depth = loop * len(self.layers) + index
+                visits = slice(len(next_kv), len(next_kv) + self._attention_loops)
                 hidden, present = layer(
                     hidden,
                     context_kvs[index],
                     rope,
-                    past_draft_kv[depth],
+                    past_draft_kv[visits],
                     attention_masks[layer.self_attn.sliding_window],
                     None
                     if static_kv is None
-                    else (static_kv.draft[depth], static_kv.attention[index]),
+                    else (static_kv.draft[visits], static_kv.attention[index]),
                     draft_step,
                 )
-                next_kv.append(present)
+                next_kv.extend(present)
         normalized = self.norm(hidden)
         return LEagleForwardOutput(
             normalized, normalized if self.norm_output else hidden, tuple(next_kv)
@@ -772,7 +786,7 @@ class LEagleDraftModel(nn.Module):
         state_index = (context_lengths - 1).view(batch, 1, 1).expand(-1, 1, width)
         state = context.gather(1, state_index)
         token = anchor_token.long()
-        caches = [None] * (len(self.layers) * self.num_loops)
+        caches = None
         proposals = []
         context_visible = positions < context_lengths[:, None]
         for step in range(num_tokens):
@@ -827,7 +841,7 @@ class LEagleDraftModel(nn.Module):
             layer.self_attn.project_context(context, context_rope)
             for layer in self.layers
         ]
-        caches = [None] * (len(self.layers) * self.num_loops)
+        caches = None
         state, token = context[:, -1:], anchor_token.long()
         proposals = []
         for step in range(num_tokens):

@@ -13,7 +13,7 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /path/to/Qwen3-4B \
 ```
 
 Use the verifier checkpoint used during training. Physical depth, loop count,
-normalization, attention geometry/windows and auxiliary feature indices come
+loop mode, normalization, attention geometry/windows and auxiliary feature indices come
 from the saved training config. They are not inferred from the directory name.
 HF auxiliary indices are preserved, including embedding slot zero; capture is
 sorted and features are reordered back to the checkpoint's concatenation order.
@@ -21,18 +21,27 @@ Draft vocabulary mappings use `absolute_target_id = draft_id + d2t[draft_id]`.
 Weights load by their original training names, with missing weights and invalid
 mappings rejected. No `speculators` package is needed for serving.
 
-Each proposal step fuses the bonus/known token with the previous draft state,
-then visits the shared physical decoder stack `num_loops` times. Each logical
-`(loop, layer)` has independent draft KV. The verified target context stays fixed
-during a proposal round. Context K/V projections are reused by all loops and
+Each proposal step fuses the bonus or known token with the previous draft state.
+The checkpoint's `loop_mode` determines how each token traverses the decoder.
+
+- `full` repeats the entire stack `num_loops` times. Older checkpoints default to this mode.
+- `attn` repeats each physical layer's attention `num_loops` times before its FFN.
+- `ffn` runs each physical layer's attention once, then repeats its FFN `num_loops` times.
+
+Each attention call has its own draft KV history. The verified target context stays
+fixed during a proposal round. Context K/V projections are reused by all loops and
 draft token steps in that round. Rejected target positions are excluded from
 the next round; partial prefills accumulate context without emitting proposals.
+
+Omit `num_speculative_tokens` to use the checkpoint's saved proposal length,
+such as 15 for a longer-rollout finetune. An explicit value overrides the saved
+length. Checkpoints without proposal metadata require an explicit value.
 
 Both eager and FULL rollouts call the same public single-step `model(...)`
 interface. `forward(input_ids, positions, *, hidden_states, context_kvs,
 attention_masks, past_draft_kv=None)` returns `LEagleForwardOutput` containing
 normalized `hidden_states` for `compute_logits`, `recurrent_state` for the next
-token, and immutable `past_draft_kv` per logical `(loop, layer)`. Context K/V is
+token, and immutable `past_draft_kv` per attention call. Context K/V is
 prepared incrementally from verified target features by the serving executor.
 The caller provides visibility masks and
 performs token selection after `compute_logits`.

@@ -1540,6 +1540,13 @@ class SpeculativeConfig:
                         if block_size is None:
                             block_size = getattr(hf_config, "dspark_block_size", None)
                         self.num_speculative_tokens = block_size
+                elif self.method == "leagle":
+                    if self.num_speculative_tokens is None:
+                        self.num_speculative_tokens = getattr(
+                            self.draft_model_config.hf_config,
+                            "leagle_trained_speculative_tokens",
+                            None,
+                        )
                 elif n_predict is not None:
                     if self.num_speculative_tokens is None:
                         # Default to max value defined in draft model config.
