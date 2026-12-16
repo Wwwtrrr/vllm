@@ -140,6 +140,7 @@ class LEagleSpeculator(DraftModelSpeculator):
         self.model.configure_inference(
             fused_projections=options.fused_projections,
             rms_norm=self.create_rmsnorm_impl() if options.fused_rmsnorm else None,
+            grouped_decode=self.full_draft and self.device.type == "npu",
         )
         if options.optimized_executor:
             self.execution = LEagleExecution(

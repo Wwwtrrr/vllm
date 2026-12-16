@@ -121,6 +121,20 @@ def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor
     return x * cos.unsqueeze(1) + _rotate_half(x) * sin.unsqueeze(1)
 
 
+def _single_token_gqa(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    # Heads sharing one KV head also share one visibility mask. Use SDPA's
+    # query length axis for these heads, leaving the cached K and V untouched.
+    batch, heads, _, dim = query.shape
+    kv_heads = key.size(1)
+    groups = heads // kv_heads
+    grouped = query.reshape(batch, kv_heads, groups, dim)
+    shared_mask = mask.expand(-1, -1, groups, -1).contiguous()
+    output = F.scaled_dot_product_attention(grouped, key, value, attn_mask=shared_mask)
+    return output.reshape_as(query)
+
+
 class LEagleForwardOutput(NamedTuple):
     hidden_states: torch.Tensor
     recurrent_state: torch.Tensor
@@ -212,6 +226,7 @@ class LEagleAttention(nn.Module):
             raise ValueError("LEAGLE attention heads are incompatible with TP")
         self.num_heads = heads // tp.size
         self.num_kv_heads = max(1, kv_heads // tp.size)
+        self._grouped_decode = False
         width = config.hidden_size
         bias = config.attention_bias
         replicas = max(1, tp.size // kv_heads)
@@ -298,11 +313,23 @@ class LEagleAttention(nn.Module):
             present = (key, value)
             key = torch.cat((context_kv[0], key), dim=-2)
             value = torch.cat((context_kv[1], value), dim=-2)
-        # Explicit repetition also supports backends without SDPA enable_gqa.
         groups = self.num_heads // self.num_kv_heads
-        key = key.repeat_interleave(groups, dim=1)
-        value = value.repeat_interleave(groups, dim=1)
-        output = F.scaled_dot_product_attention(query, key, value, attn_mask=mask)
+        if (
+            self._grouped_decode
+            and query.dtype == torch.bfloat16
+            and query.shape[2] == 1
+            and not torch.is_grad_enabled()
+            and groups > 1
+            and mask is not None
+            and mask.ndim == 4
+            and mask.shape[1:3] == (1, 1)
+        ):
+            output = _single_token_gqa(query, key, value, mask)
+        else:
+            # Explicit repetition also supports backends without SDPA enable_gqa.
+            key = key.repeat_interleave(groups, dim=1)
+            value = value.repeat_interleave(groups, dim=1)
+            output = F.scaled_dot_product_attention(query, key, value, attn_mask=mask)
         return self.o_proj(
             output.transpose(1, 2).reshape(*hidden.shape[:2], -1)
         ), present
@@ -664,10 +691,13 @@ class LEagleDraftModel(nn.Module):
         return self.hidden_norm(self.fc(features))
 
     @torch.no_grad()
-    def configure_inference(self, *, fused_projections=False, rms_norm=None):
+    def configure_inference(
+        self, *, fused_projections=False, rms_norm=None, grouped_decode=False
+    ):
         self._fused_projections = fused_projections
         for layer in self.layers:
             attention = layer.self_attn
+            attention._grouped_decode = grouped_decode
             if fused_projections:
                 projections = (attention.q_proj, attention.k_proj, attention.v_proj)
                 attention._qkv_weight = torch.cat([p.weight for p in projections])
@@ -930,5 +960,9 @@ class LEagleDraftModel(nn.Module):
                 raise ValueError("Invalid LEAGLE draft-to-target vocabulary mapping")
         if getattr(self, "_fused_projections", False):
             implementation = self.norm.implementation
-            self.configure_inference(fused_projections=True, rms_norm=implementation)
+            self.configure_inference(
+                fused_projections=True,
+                rms_norm=implementation,
+                grouped_decode=self.layers[0].self_attn._grouped_decode,
+            )
         return loaded & dict(self.named_parameters()).keys()

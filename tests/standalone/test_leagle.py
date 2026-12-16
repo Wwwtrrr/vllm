@@ -99,6 +99,31 @@ def make_model(config):
     return model_module.LEagleDraftModel(vllm_config=config).eval()
 
 
+@pytest.mark.parametrize("batch,kv_heads,groups", [(1, 1, 2), (4, 8, 4)])
+def test_single_token_gqa_shares_kv_and_preserves_head_order(batch, kv_heads, groups):
+    query = torch.randn(batch, kv_heads * groups, 1, 8, dtype=torch.float64)
+    # A partial static cache can have padding between the context and draft.
+    cache = torch.randn(2, batch, kv_heads, 23, 8, dtype=query.dtype)
+    key, value = cache[:, :, :, :17]
+    positions = torch.arange(17)
+    visible = (positions < (12 - torch.arange(batch))[:, None]) | (positions >= 14)
+    mask = visible[:, None, None, :]
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+    expected = sdpa(
+        query,
+        key.repeat_interleave(groups, dim=1),
+        value.repeat_interleave(groups, dim=1),
+        attn_mask=mask,
+    )
+    with patch.object(
+        model_module.F, "scaled_dot_product_attention", wraps=sdpa
+    ) as call:
+        actual = model_module._single_token_gqa(query, key, value, mask)
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    _, used_key, used_value = call.call_args.args
+    assert used_key is key and used_value is value
+
+
 def test_config_preserves_training_geometry_and_feature_order():
     config = architecture(3, 4, reduced=True, norm=False, window=8)
     converted = copy.deepcopy(config["transformer_layer_config"])
@@ -531,7 +556,9 @@ def test_packed_projections_preserve_logits_and_checkpoint_names(dtype):
     )
 
 
-@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize(
+    "full,grouped_decode", [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize(
     "reuse,static,batch",
     [
@@ -551,7 +578,7 @@ def test_packed_projections_preserve_logits_and_checkpoint_names(dtype):
     ],
 )
 def test_optimized_serving_matches_reference_across_requests_and_rounds(
-    runtime, full, reuse, static, batch, dtype, candidate
+    runtime, full, grouped_decode, reuse, static, batch, dtype, candidate
 ):
     config = architecture(2, 2, window=4)
     if candidate is True:
@@ -560,7 +587,7 @@ def test_optimized_serving_matches_reference_across_requests_and_rounds(
         )
     reference = make_model(config).to(dtype=dtype)
     model = copy.deepcopy(reference)
-    model.configure_inference(fused_projections=True)
+    model.configure_inference(fused_projections=True, grouped_decode=grouped_decode)
     context = context_module.LEagleContext(3, 16, 16, dtype=dtype, device="cpu")
     options = execution_module.LEagleExecutionOptions(
         reuse_context_kv=reuse, static_draft_kv=static, batch_drafts=batch
