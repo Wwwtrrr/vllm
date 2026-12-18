@@ -58,6 +58,27 @@ Set `enable_adaptive_verification: false` to verify the full block for every req
 - Not supported with LoRA (the per-token LoRA mapping is built from CPU-side boundaries) or pipeline parallelism (cost curves and confidences exist only on the last rank).
 - Without a confidence head, `use_local_argmax_reduction` is rejected. The estimator needs the full draft logits, which local argmax reduction never materializes.
 
+## DeepInfer-style adaptive verification (DSpark)
+
+Set `deepinfer_adaptive_verification: true` in `speculative_config` with
+`method: "dspark"`. This selects adaptive verification and probabilistic
+drafting. The DP=1 budget policy follows DeepInfer commit `68f0edbe7f273b2465303b014a5b763b0d3643df`.
+The cost model starts with a short-context target profile and uses
+completed decode steps to estimate a per-graph-size normalized latency
+correction and a rolling sampler median. This port currently supports DP=1.
+It searches feasible graph
+buckets and uses the same confidence-based per-request prefix allocation.
+
+At each Markov step, the draft applies request temperature, computes the
+Top-P nucleus over the full vocabulary, and then caps it at Top-K. Equal
+logits are ordered by token ID. It caches the normalized proposal log
+probabilities for the existing target rejection sampler. In this mode,
+`temperature=0` yields a point mass at the greedy token. The port uses
+vLLM's draft random stream.
+
+The flag defaults to `false`. To run standard adaptive verification, set
+`enable_adaptive_verification: true` and leave the DeepInfer-style flag off.
+
 ## Tuning the cost profile
 
 Step costs are profiled against a synthetic KV context, 8192 tokens by default. Deployments serving much longer contexts may want to raise it so the profiled step reads a more realistic amount of cache (this matters a bit less for sparse attention models like DeepSeek-v4 since the cheap indexer is the main cost that scales with context length).

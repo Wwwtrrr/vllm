@@ -850,12 +850,13 @@ class VllmConfig:
             self.compilation_config.max_decode_cudagraph_capture_tokens
             or max_requests * decode_query_len,
         )
-        return validate_cudagraph_capture_grid(
-            current_platform.get_varlen_decode_cudagraph_capture_grid(
-                max_tokens, self.performance_mode == "interactivity"
-            ),
-            max_tokens,
+        grid = current_platform.get_varlen_decode_cudagraph_capture_grid(
+            max_tokens, self.performance_mode == "interactivity"
         )
+        extra_sizes = self.compilation_config.extra_varlen_decode_cudagraph_token_sizes
+        if extra_sizes:
+            grid = sorted({*grid, *(size for size in extra_sizes if 0 < size <= max_tokens)})
+        return validate_cudagraph_capture_grid(grid, max_tokens)
 
     @property
     def use_cumem_cudagraph_pool(self) -> bool:

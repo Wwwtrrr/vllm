@@ -222,6 +222,8 @@ class LogitsProcessor(PluggableLayer):
         lm_head: VocabParallelEmbedding,
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
+        *,
+        ignore_nan: bool = False,
     ) -> torch.Tensor:
         """Vocab-parallel argmax without all-gathering full logits.
 
@@ -245,6 +247,8 @@ class LogitsProcessor(PluggableLayer):
 
         self._mask_outside_vocab(logits, lm_head)
 
+        if ignore_nan:
+            logits.nan_to_num_(nan=-float("inf"), posinf=float("inf"), neginf=-float("inf"))
         local_max_vals, local_max_indices = logits.max(dim=-1)
 
         # Convert shard-local indices to global vocab indices.

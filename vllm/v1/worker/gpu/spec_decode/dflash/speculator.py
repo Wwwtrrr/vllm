@@ -159,11 +159,25 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             cudagraph_mode = CUDAGraphMode.NONE
 
+        graph_options = {}
+        stride = self.speculative_config.deepinfer_draft_graph_request_stride
+        if (
+            stride is not None
+            and self.speculative_config.method == "dspark"
+            and self.speculative_config.deepinfer_adaptive_verification
+            and cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            original = self.vllm_config.compilation_config.decode_cudagraph_capture_request_sizes
+            additional = range(stride, self.max_num_reqs + 1, stride)
+            graph_options["decode_request_sizes"] = sorted(
+                {1, self.max_num_reqs, *(original or ()), *additional}
+            )
         self.query_cudagraph_manager = DFlashCudaGraphManager(
             self.vllm_config,
             self.device,
             cudagraph_mode,
             decode_query_lens={self.num_query_per_req: self.max_num_reqs},
+            **graph_options,
         )
 
     def capture(self) -> None:

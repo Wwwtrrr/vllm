@@ -150,6 +150,8 @@ def gather_draft_sampled(
 
 
 class RejectionSampler:
+    draft_logits_are_logq = False
+
     def __init__(
         self,
         sampler: Sampler,
@@ -160,6 +162,9 @@ class RejectionSampler:
     ):
         self.sampler = sampler
         self.watermark_key = watermark_key
+        self.draft_logits_are_logq = spec_config.use_deepinfer_sampling
+        if self.draft_logits_are_logq and watermark_key is not None:
+            raise ValueError("DeepInfer draft sampling does not support watermarking.")
         if watermark_key is not None:
             assert isinstance(sampler, GPUWatermarkSampler)
         self.num_speculative_steps = spec_config.num_speculative_tokens
@@ -283,6 +288,11 @@ class RejectionSampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
         )
+        temperature = self.sampler.sampling_states.temperature.gpu
+        if self.draft_logits_are_logq:
+            # Target logits have already been processed; keep greedy rows at
+            # zero and avoid scaling the cached log q a second time.
+            temperature = (temperature != 0).to(temperature.dtype)
         sampled, num_sampled = rejection_sample(
             processed_logits,
             draft_logits,
@@ -292,7 +302,7 @@ class RejectionSampler:
             idx_mapping,
             expanded_idx_mapping,
             expanded_local_pos,
-            self.sampler.sampling_states.temperature.gpu,
+            temperature,
             self.sampler.sampling_states.seeds.gpu,
             self.num_speculative_steps,
             self.synthetic_conditional_rates,

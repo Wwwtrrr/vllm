@@ -606,8 +606,9 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
-        batches_to_profile=lambda sizes: [{"num_tokens": n} for n in sizes],
-        set_initial_cost_curves=curves.append,
+        online_costs=None,
+        batches_to_profile=lambda sizes, **_: [{"num_tokens": n} for n in sizes],
+        set_initial_cost_curves=lambda timings, **_: curves.append(timings),
     )
     total, cached = 16 << 30, [0]
 

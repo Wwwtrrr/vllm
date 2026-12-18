@@ -22,6 +22,230 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.deepinfer import (
+    DeepInferConfidenceHistory,
+    DeepInferVerificationCosts,
+)
+from vllm.v1.worker.gpu.spec_decode.dspark.draft_sampling import (
+    deepinfer_draft_logprobs,
+)
+
+
+@pytest.mark.parametrize(
+    ("tolerance", "expected_tokens"), [(0.0, 3), (0.01, 3), (0.03, 4)]
+)
+def test_deepinfer_selects_budget_within_throughput_tolerance(
+    tolerance, expected_tokens
+):
+    target_ms = np.array([0.0, 0.0, 1.0, 1.2, 1.55])
+    manager = make_manager(np.array([[0.9], [0.8]], dtype=np.float32), target_ms)
+    manager.online_costs = DeepInferVerificationCosts()
+    manager.online_costs.graph_sizes = [2, 3, 4]
+    manager.online_costs.target_ms = target_ms
+    manager._throughput_tolerance = tolerance
+
+    num_tokens = manager.get_num_tokens(
+        {"low": 2, "high": 2}, {"low": [0], "high": [1]}
+    )
+    # The wider budget is about 1.2% below the predicted maximum.
+    assert num_tokens == expected_tokens
+
+
+def test_deepinfer_budget_history_skips_inactive_rounds_and_recycled_slots():
+    history = DeepInferConfidenceHistory(2, 2, 2)
+    request = np.array([0])
+    other = np.array([1])
+    history.submitted(0, request)
+    history.completed(0, np.full((2, 2), 0.25))
+    history.submitted(1, other)
+    history.completed(1, np.full((2, 2), 0.75))
+    history.submitted(0, request)
+    history.completed(0, np.full((2, 2), 0.50))
+    np.testing.assert_array_equal(history.previous_for_budget(request), [[0.25, 0.25]])
+
+    history.submitted(1, request)
+    history.reset(0)
+    history.submitted(0, request)
+    history.completed(1, np.full((2, 2), 0.50))
+    np.testing.assert_array_equal(history.previous_for_budget(request), [[1.0, 1.0]])
+
+
+def test_deepinfer_uses_equal_graph_weights_and_sampler_fallback():
+    policy = DeepInferVerificationCosts()
+    policy.graph_sizes = [4, 8, 12, 16]
+    policy.target_ms = np.arange(20, dtype=np.float64)
+    for _ in range(20):
+        policy.observe(4, 2, 8.0, 2.0)
+    for _ in range(10):
+        policy.observe(8, 4, 32.0, 4.0)
+    budgets, costs = policy.costs(4, 9, 2)
+    np.testing.assert_array_equal(budgets, [0, 4, 8, 9])
+    np.testing.assert_array_equal(costs, [14.0, 26.0, 38.0, 50.0])
+    _, fallback = policy.costs(4, 9, 3)
+    np.testing.assert_array_equal(fallback, [16.0, 28.0, 40.0, 52.0])
+
+
+def test_deepinfer_keeps_startup_cost_until_history_threshold():
+    policy = DeepInferVerificationCosts()
+    policy.graph_sizes = [4, 8]
+    policy.target_ms = np.arange(9, dtype=np.float64)
+    for _ in range(4):
+        policy.observe(4, 2, 8.0, 3.0)
+    np.testing.assert_array_equal(policy.costs(3, 5, 2)[1], [4.0, 8.0])
+    policy.observe(4, 2, 8.0, 3.0)
+    np.testing.assert_array_equal(policy.costs(3, 5, 2)[1], [7.0, 11.0])
+
+
+def test_deepinfer_local_costs_interpolate_only_supported_forward_residuals():
+    policy = DeepInferVerificationCosts(local_graph_costs=True)
+    policy.graph_sizes = [4, 8, 12, 16, 20]
+    policy.target_ms = np.arange(21, dtype=np.float64)
+    for _ in range(10):
+        policy.observe(8, 4, 16.0, 2.0)
+    for _ in range(7):
+        policy.observe(16, 4, 20.0, 2.0)
+    # Only a single reliable anchor. Keep the global slope and sampler cost.
+    np.testing.assert_allclose(policy.costs(4, 16, 4)[1], [10, 18, 26, 34, 42])
+    policy.observe(16, 4, 20.0, 2.0)
+    budgets, costs = policy.costs(4, 16, 4)
+    np.testing.assert_array_equal(budgets, [0, 4, 8, 12, 16])
+    # Interpolate +8 and +4 ms, not their per-token rates. No extrapolation.
+    np.testing.assert_allclose(costs, [10, 18, 20, 22, 42])
+    # With a local cap, several candidates can execute on the same graph.
+    np.testing.assert_allclose(policy.costs(4, 7, 4)[1], [10, 18, 20, 20, 20])
+
+
+def test_deepinfer_local_costs_reject_nonpositive_interpolated_times():
+    policy = DeepInferVerificationCosts(local_graph_costs=True)
+    policy.graph_sizes = [4, 8, 12]
+    policy.target_ms = np.full(13, 10.0)
+    policy.target_ms[8] = 1.0
+    for _ in range(10):
+        policy.observe(4, 2, 5.0, 1.0)
+        policy.observe(12, 2, 5.0, 1.0)
+    np.testing.assert_allclose(policy.costs(3, 9, 2)[1], [6, 2, 6])
+
+
+def _delta_policy():
+    policy = DeepInferVerificationCosts(graph_delta_costs=True)
+    policy.graph_sizes = [4, 8, 12, 16, 20]
+    policy.target_ms = np.arange(21, dtype=np.float64)
+    return policy
+
+
+def test_deepinfer_graph_delta_pair_direction_anchor_and_cap():
+    policy = _delta_policy()
+    for g in [8, 12, 8, 12]:
+        policy.observe(g, 4, 8.0 if g == 8 else 10.0, 0.0)
+    # Insufficient reverse evidence. All prices stay at the startup curve.
+    np.testing.assert_allclose(policy.costs(4, 16, 4)[1], [4, 8, 12, 16, 20])
+    policy.observe(8, 4, 8.0, 0.0)
+    # Two pairs in each direction give the measured delta (2 ms) half weight.
+    # The most frequently observed graph (8) stays pinned. Other deltas persist.
+    np.testing.assert_allclose(policy.costs(4, 16, 4)[1], [4, 8, 11, 15, 19])
+    budgets, prices = policy.costs(4, 7, 4)
+    np.testing.assert_array_equal(budgets, [0, 4, 7, 7, 7])
+    np.testing.assert_allclose(prices, [4, 8, 11, 11, 11])
+    np.testing.assert_array_equal(policy.costs(4, 0, 4)[1], [4] * 5)
+
+
+def test_deepinfer_graph_delta_rejects_gaps_and_unmatched_batches():
+    policy = _delta_policy()
+    for step, (g, bs) in enumerate([(4, 4), (12, 4), (8, 2), (12, 4)] * 4):
+        policy.observe(g, bs, g, 1, step=step * 2)
+    assert not policy.deltas.pairs
+    for g, bs in [(4, 4), (12, 4), (8, 2), (12, 4)] * 4:
+        policy.observe(g, bs, g, 1)
+    assert not policy.deltas.pairs
+    np.testing.assert_allclose(policy.costs(4, 16, 4)[1], [5, 9, 13, 17, 21])
+
+
+def test_deepinfer_graph_delta_includes_sampler_and_expires():
+    policy = _delta_policy()
+    for g in [8, 12, 8, 12, 8]:
+        policy.observe(g, 4, g, 1.0 if g == 8 else 3.0)
+    _, t = policy.costs(4, 16, 4)
+    assert t[2] - t[1] == pytest.approx(5.0)
+    for _ in range(520):
+        policy.observe(8, 4, 8.0, 1.0)
+    np.testing.assert_allclose(policy.costs(4, 16, 4)[1], [5, 9, 13, 17, 21])
+
+
+def test_deepinfer_graph_delta_robust_to_spike_and_one_way_drift():
+    policy = _delta_policy()
+    for i, g in enumerate([8, 12, 8, 12, 8, 12, 8]):
+        ms = (8 if g == 8 else 10) + i * 0.5 + (500 if i == 3 else 0)
+        policy.observe(g, 4, ms, 1.0)
+    _, t = policy.costs(4, 16, 4)
+    assert t[2] - t[1] == pytest.approx(2.8)
+    assert np.all(t > 0)
+    with pytest.raises(ValueError):
+        DeepInferVerificationCosts(local_graph_costs=True, graph_delta_costs=True)
+
+
+def test_deepinfer_graph_delta_timing_skips_do_not_bridge_prefill(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode import deepinfer
+
+    class Event:
+        def record(self):
+            pass
+
+        def query(self):
+            return True
+
+        def elapsed_time(self, end):
+            return 1.0
+
+    def events():
+        return SimpleNamespace(
+            forward_start=Event(), forward_end=Event(),
+            drafter_start=Event(), drafter_end=Event(),
+        )
+
+    monkeypatch.setattr(deepinfer, "StepTimingEvents", events)
+    policy = _delta_policy()
+    for g, prefill, full in [(8, False, True), (8, True, True),
+                             (12, False, True), (8, False, False)] * 5:
+        batch = SimpleNamespace(
+            num_tokens_after_padding=g, num_reqs=4, is_prefilling_np=np.array([prefill])
+        )
+        policy.begin_forward(batch, full)
+        policy.end_forward()
+        policy.begin_sample()
+        policy.end_sample()
+    policy._retire()
+    assert len(policy._forwards) == 10 and not policy.deltas.pairs
+
+
+@pytest.mark.parametrize("width", [3, 7])
+@pytest.mark.parametrize("temp", [None, [1.0], [0.8, 1.2, 2.0, 1.4, 1.1, 1.0, 1.8]])
+def test_deepinfer_confidence_temperature_precedes_prefix_product(width, temp):
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    def raw(hidden, markov):
+        return hidden[:, 0] + markov[:, 0]
+
+    model = SimpleNamespace(
+        model=SimpleNamespace(confidence_head=raw),
+        compute_confidence=lambda x, m: torch.sigmoid(raw(x, m)),
+    )
+    worker = SimpleNamespace(
+        model=model,
+        use_confidence_head=True,
+        _confidence_temperature=None if temp is None else torch.tensor(temp),
+    )
+    hidden = torch.linspace(-3, 3, 2 * width).view(-1, 1)
+    features = torch.full((2, width, 1), 0.5)
+    shape = torch.Size((2, width))
+    actual = DSparkSpeculator._confidence(worker, hidden, features, shape)
+    expected = torch.sigmoid(
+        (hidden.view(shape) + 0.5) / torch.tensor(temp or [1.0])[:width]
+    )
+    torch.testing.assert_close(actual, expected)
+    survival = actual.cumprod(dim=1)
+    assert (survival[:, 1:] <= survival[:, :-1]).all()
+    worker.use_confidence_head = False
+    assert DSparkSpeculator._confidence(worker, hidden, features, shape) is None
 
 
 def make_manager(
@@ -30,6 +254,11 @@ def make_manager(
     num_reqs, num_steps = confidences.shape
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.num_speculative_steps = num_steps
+    manager.online_costs = None
+    manager.collect_budget_stats = True
+    manager.short_draft_width = None
+    manager._throughput_tolerance = 0.0
+    manager.deepinfer_history = None
     manager._stale_confidences = [SimpleNamespace(np=confidences)]  # type: ignore[list-item]  # CPU-only confidence buffer.
     manager._stale_idx = 0
     manager.req_states = SimpleNamespace(
@@ -80,9 +309,14 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     adaptive_module.assign_draft_token_budget = assign_budget
     adaptive_module.async_tensor_h2d = tensor_h2d
 
-    def layout(stale, current, verify_cost_ms):
+    def layout(stale, current, verify_cost_ms, *, leader_only=False):
         """Each rank's batch layout for one step with one draft per request."""
         manager = make_manager(stale, np.array(verify_cost_ms))
+        if leader_only:
+            manager.collect_budget_stats = rank == 0
+            manager.online_costs = DeepInferVerificationCosts()
+            manager.online_costs.graph_sizes = [2, 3, 4]
+            manager.online_costs.target_ms = np.asarray(verify_cost_ms, dtype=float)
         manager._confidence_probs = torch.from_numpy(current)
         manager._batch_draft_capacity = torch.empty(2, dtype=torch.int32)
         manager._num_non_draft_tokens = torch.empty(2, dtype=torch.int32)
@@ -113,10 +347,11 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     stale = np.full((2, 1), 0.5, dtype=np.float32)
     current = np.array([[up], [down]] if rank == 0 else [[down], [up]])
     boundary_layouts = layout(stale, current, [1, 1, 1, 1, 100])
+    leader_layouts = layout(stale, current, [1, 1, 1, 1, 100], leader_only=True)
 
     parallel_state._TP.destroy()
     dist.destroy_process_group()
-    for layouts in (budget_layouts, boundary_layouts):
+    for layouts in (budget_layouts, boundary_layouts, leader_layouts):
         assert all(layout == layouts[0] for layout in layouts), layouts
 
 
@@ -251,7 +486,7 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+            vllm_config=SimpleNamespace(max_concurrent_batches=2, speculative_config=None),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )
@@ -345,15 +580,17 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.online_costs = None
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
     curves: dict[str, list[tuple[int, float]]] = {}
-    monkeypatch.setattr(
-        manager,
-        "set_cost_curves",
-        lambda draft, verify: curves.update(draft=draft, verify=verify),
-    )
+
+    def record_curves(draft, verify, *, for_mixed):
+        assert not for_mixed
+        curves.update(draft=draft, verify=verify)
+
+    monkeypatch.setattr(manager, "set_cost_curves", record_curves)
 
     timings = [
         StepTimingSample(
@@ -521,3 +758,20 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_deepinfer_draft_sampling_applies_nucleus_before_stable_top_k():
+    # Weights 4:3:2:1, p=0.55 retains two tokens before k=2 is applied.
+    # Filtering k=2 first would instead retain only token 0 at this p.
+    # On a uniform row, p=0.5 retains precisely the first two token IDs.
+    logits = torch.tensor([[4.0, 3.0, 2.0, 1.0], [1.0] * 4, [1.0] * 4]).log()
+    logprobs = deepinfer_draft_logprobs(
+        logits,
+        torch.tensor([1.0, 1.0, 0.0]),
+        torch.tensor([2, -1, 4], dtype=torch.int32),
+        torch.tensor([0.55, 0.5, 1.0]),
+    )
+    expected = torch.tensor(
+        [[4 / 7, 3 / 7, 0, 0], [0.5, 0.5, 0, 0], [1.0, 0, 0, 0]]
+    ).log()
+    torch.testing.assert_close(logprobs, expected)

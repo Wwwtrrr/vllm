@@ -83,6 +83,7 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self.needs_extra_logits_processing = np.zeros(max_num_reqs, dtype=bool)
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
@@ -98,10 +99,11 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        needs_extra = self.thinking_budget_state.add_request(req_idx, sampling_params)
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            needs_extra |= processor.add_request(req_idx, sampling_params)
+        self.needs_extra_logits_processing[req_idx] = needs_extra
+        may_mask = self.sampling_states.masks_logits(req_idx) or needs_extra
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
 

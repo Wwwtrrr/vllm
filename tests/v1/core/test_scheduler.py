@@ -11,7 +11,10 @@ import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import (
+    MockKVConnectorMetadata,
+    create_model_runner_output,
+)
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -1866,6 +1869,99 @@ def test_throttle_defers_inflight_prefill_chunk():
     # When the cadence opens again, the prefill chunk resumes.
     output = scheduler.schedule()
     assert "chk0" in output.num_scheduled_tokens
+
+
+@pytest.fixture
+def deepinfer_phase_scheduler(tmp_path):
+    OPTConfig().save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        max_num_batched_tokens=50,
+        max_model_len=128,
+        skip_tokenizer_init=True,
+    )
+    scheduler.deepinfer_separate_prefill_decode = True
+    return scheduler
+
+
+def test_deepinfer_separates_chunked_prefill_and_decode(deepinfer_phase_scheduler):
+    scheduler = deepinfer_phase_scheduler
+    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    scheduler.add_request(decode)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([decode]))
+    assert not decode.is_prefill_chunk
+
+    (prompt,) = create_requests(num_requests=1, num_tokens=80, req_ids=["prompt"])
+    scheduler.add_request(prompt)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prompt": 50}
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["prompt"],
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert prompt.is_prefill_chunk
+
+    scheduler._deepinfer_decode_steps = 69
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"decode"}
+    assert scheduler._deepinfer_decode_steps == 70
+    scheduler.update_from_output(output, create_model_runner_output([decode]))
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prompt": 30}
+    assert scheduler._deepinfer_decode_steps == 0
+
+
+def test_deepinfer_failed_prefill_admission_retries_decode(
+    deepinfer_phase_scheduler, monkeypatch
+):
+    scheduler = deepinfer_phase_scheduler
+    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    scheduler.add_request(decode)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([decode]))
+
+    (prompt,) = create_requests(num_requests=1, num_tokens=32, req_ids=["prompt"])
+    scheduler.add_request(prompt)
+    allocate_slots = scheduler.kv_cache_manager.allocate_slots
+    attempted = []
+
+    def block_prompt(request, *args, **kwargs):
+        attempted.append(request.request_id)
+        if request is prompt:
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", block_prompt)
+    output = scheduler.schedule()
+    assert attempted == ["prompt", "decode"]
+    assert set(output.num_scheduled_tokens) == {"decode"}
+    assert scheduler._deepinfer_decode_steps == 1
+
+
+def test_deepinfer_blocked_decode_allows_prefill_in_same_step(
+    deepinfer_phase_scheduler,
+):
+    scheduler = deepinfer_phase_scheduler
+    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    scheduler.add_request(decode)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([decode]))
+    scheduler._deepinfer_decode_steps = 1
+    decode.next_decode_eligible_step = scheduler.current_step + 2
+
+    (prompt,) = create_requests(num_requests=1, num_tokens=32, req_ids=["prompt"])
+    scheduler.add_request(prompt)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prompt": 32}
+    assert scheduler._deepinfer_decode_steps == 0
 
 
 def test_throttle_capacity_bound_guard_admits():

@@ -855,6 +855,11 @@ class CompilationConfig:
     batches take the prefill graphs. It also bounds adaptive verification's
     token-keyed graphs. None (default): 8192 on SM100 GPUs, otherwise no budget.
     Wider decode graphs take memory from the KV cache."""
+    extra_varlen_decode_cudagraph_token_sizes: list[int] | None = None
+    """Additional token counts for FULL variable-length verification graphs.
+    Sizes outside the resolved decode token budget are ignored. The regular
+    platform grid and its maximum are retained.
+    """
     cudagraph_copy_inputs: bool = False
     """Deprecated: has no effect and will be removed in v0.37.0. The model runner
     already passes persistent input buffers to CUDA graphs."""

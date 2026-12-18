@@ -43,9 +43,12 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
 )
-from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax, greedy_bias_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.draft_sampling import (
+    deepinfer_draft_logprobs,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
@@ -83,6 +86,19 @@ class DSparkSpeculator(DFlashSpeculator):
         )
 
         self.use_confidence_head: bool = False
+        self._confidence_temperature: torch.Tensor | None = None
+        self.use_deepinfer = self.speculative_config.deepinfer_adaptive_verification
+        self.use_deepinfer_sampling = self.speculative_config.use_deepinfer_sampling
+        if self.use_deepinfer_sampling:
+            if self._draft_topk is not None:
+                raise ValueError("DeepInfer-style sampling requires full Markov logits.")
+            self._request_draft_top_k = torch.full(
+                (self.max_num_reqs,), torch.iinfo(torch.int32).max,
+                device=device, dtype=torch.int32,
+            )
+            self._request_draft_top_p = torch.ones(
+                self.max_num_reqs, device=device, dtype=torch.float32
+            )
 
         # Set when the sequential sampling can be batch-sharded across TP.
         self._sharded_sequential_comm: DeviceCommunicatorBase | None = None
@@ -93,20 +109,40 @@ class DSparkSpeculator(DFlashSpeculator):
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         tp_size = get_tp_group().world_size
-        if tp_size > 1 and batch_sharded_sampling_enabled(
-            self.vllm_config, target_model
+        spec_config = self.vllm_config.speculative_config
+        npu_greedy_sharding = (
+            self.device.type == "npu"
+            and not self.use_draft_logits
+            and spec_config.deepinfer_adaptive_verification
+            and spec_config.deepinfer_shard_greedy_drafts
+            and getattr(self.model, "supports_hccl_greedy_sharding", False)
+        )
+        if (
+            not self.use_deepinfer_sampling
+            and tp_size > 1
+            and (
+                npu_greedy_sharding
+                or batch_sharded_sampling_enabled(self.vllm_config, target_model)
+            )
         ):
-            self._try_enable_sharded_sequential_sampling()
+            self._try_enable_sharded_sequential_sampling(allow_hccl=npu_greedy_sharding)
 
         self._fuse_markov_bias = (
-            self.draft_logits is not None
+            not self.use_deepinfer_sampling
+            and self.draft_logits is not None
             and self._d2t_scatter_index is None
             and self.draft_watermarker is None
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
         )
 
-    def _try_enable_sharded_sequential_sampling(self) -> None:
+    def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler):
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+        if self.use_deepinfer_sampling:
+            self._request_draft_top_k.copy_(sampler.sampling_states.top_k.gpu)
+            self._request_draft_top_p.copy_(sampler.sampling_states.top_p.gpu)
+
+    def _try_enable_sharded_sequential_sampling(self, *, allow_hccl: bool = False) -> None:
         tp_group = get_tp_group()
         tp_size = tp_group.world_size
         comm = tp_group.device_communicator
@@ -127,7 +163,7 @@ class DSparkSpeculator(DFlashSpeculator):
             getattr(lm_head, "tp_size", None) != tp_size
         ):
             reason = "the draft model cannot compute vocab-sharded draft logits"
-        elif comm is None or not comm.supports_sharded_sequential_sampling:
+        elif comm is None or not (comm.supports_sharded_sequential_sampling or allow_hccl):
             reason = "the TP communicator does not support sharded sequential sampling"
 
         if reason is not None:
@@ -169,15 +205,37 @@ class DSparkSpeculator(DFlashSpeculator):
             self.enable_adaptive_verification
             and model.model.confidence_head is not None
         )
+        temperature = self.speculative_config.deepinfer_confidence_temperature
+        if temperature is not None:
+            if not self.use_confidence_head or hasattr(model, "sample_sequential"):
+                raise ValueError("STS needs the standard DSpark confidence head.")
+            self._confidence_temperature = torch.tensor(
+                temperature, dtype=torch.float32, device=self.device
+            ).reshape(-1)
         if self.use_confidence_head:
             # The acceptance estimator is not needed when a trained confidence head
             # is available.
             self.use_acceptance_estimator = False
         return model
 
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        if self.use_deepinfer_sampling:
+            return torch.float32, 0.0
+        return super().draft_logits_spec(vllm_config)
+
     def supports_batch_sharded_draft_logits(self) -> bool:
         # A model's own sample_sequential kernels write the full-size cache.
-        return not hasattr(self.model, "sample_sequential")
+        return not self.use_deepinfer_sampling and not hasattr(self.model, "sample_sequential")
+
+    def _draft_logprobs(
+        self, logits: torch.Tensor, idx_map: torch.Tensor
+    ) -> torch.Tensor:
+        return deepinfer_draft_logprobs(
+            logits,
+            self.temperature[idx_map],
+            self._request_draft_top_k[idx_map],
+            self._request_draft_top_p[idx_map],
+        )
 
     def _sample_logits(
         self,
@@ -202,6 +260,10 @@ class DSparkSpeculator(DFlashSpeculator):
             buf.index_copy_(1, self._d2t_scatter_index, logits.to(buf.dtype))
             logits = buf
 
+        if self.use_deepinfer_sampling:
+            assert bias is None
+            logits = self._draft_logprobs(logits, idx_map)
+
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
         if self.draft_watermarker is not None:
@@ -211,7 +273,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 self.temperature,
                 self.seeds,
                 sample_pos - 1,
-                apply_temperature=True,
+                apply_temperature=not self.use_deepinfer_sampling,
                 is_drafting=True,
                 logits_cache=self.draft_logits.values,
                 logits_cache_col=self._step_cols[step],
@@ -223,7 +285,7 @@ class DSparkSpeculator(DFlashSpeculator):
             self.temperature,
             self.seeds,
             sample_pos - 1,
-            apply_temperature=True,
+            apply_temperature=not self.use_deepinfer_sampling,
             is_drafting=True,
             logits_cache=self.draft_logits.values,
             logits_cache_col=self._step_cols[step],
@@ -255,8 +317,10 @@ class DSparkSpeculator(DFlashSpeculator):
         # It returns False, having done nothing, for a step that the loop
         # below must run.
         sample_sequential = getattr(self.model, "sample_sequential", None)
-        if sample_sequential is not None and sample_sequential(
-            self, num_reqs, head_hidden
+        if (
+            not self.use_deepinfer_sampling
+            and sample_sequential is not None
+            and sample_sequential(self, num_reqs, head_hidden)
         ):
             return
 
@@ -304,7 +368,7 @@ class DSparkSpeculator(DFlashSpeculator):
 
         """
         fused_chain = getattr(self.model, "sample_markov_chain", None)
-        if fused_chain is not None:
+        if not self.use_deepinfer_sampling and fused_chain is not None:
             # The per-step Markov embeddings, or None where it does not apply.
             fused_embeds = fused_chain(
                 self,
@@ -321,6 +385,16 @@ class DSparkSpeculator(DFlashSpeculator):
             prev = prev[prev_indices]
         markov_embeds = []
         hidden_by_step = hidden.view(*out_tokens.shape, -1)
+        spec_config = self.vllm_config.speculative_config
+        fuse_greedy_bias = (
+            self.device.type == "npu"
+            and spec_config.deepinfer_adaptive_verification
+            and spec_config.deepinfer_fuse_greedy_draft_bias
+            and self.draft_logits is None
+            and self.acceptance_estimator is None
+            and self.draft_watermarker is None
+            and not hasattr(self.model, "apply_output_logit_transform")
+        )
         state: torch.Tensor | None = None
         for i in range(self.num_speculative_steps):
             # Sequential stage: Markov bias from the previously sampled token.
@@ -331,14 +405,17 @@ class DSparkSpeculator(DFlashSpeculator):
             logits_i = base_logits[:, i]
             # The kernel rounds the sum to the logits dtype, as `logits + bias`
             # does only when the dtypes match.
-            if not self._fuse_markov_bias or bias.dtype != logits_i.dtype:
-                logits_i = logits_i + bias
-                if hasattr(self.model, "apply_output_logit_transform"):
-                    logits_i = self.model.apply_output_logit_transform(logits_i)
-                bias = None
-            draft_sampled_i = self._sample_logits(
-                logits_i, idx_map[:, i], sample_pos[:, i], i, bias
-            )
+            if fuse_greedy_bias:
+                draft_sampled_i = self.model.map_draft_to_target(greedy_bias_argmax(logits_i, bias))
+            else:
+                if not self._fuse_markov_bias or bias.dtype != logits_i.dtype:
+                    logits_i = logits_i + bias
+                    if hasattr(self.model, "apply_output_logit_transform"):
+                        logits_i = self.model.apply_output_logit_transform(logits_i)
+                    bias = None
+                draft_sampled_i = self._sample_logits(
+                    logits_i, idx_map[:, i], sample_pos[:, i], i, bias
+                )
             out_tokens[:, i] = draft_sampled_i
             prev = draft_sampled_i
 
@@ -358,6 +435,14 @@ class DSparkSpeculator(DFlashSpeculator):
         embeddings, or None without a confidence head."""
         if not self.use_confidence_head:
             return None
+        temperature = self._confidence_temperature
+        if temperature is not None:
+            # Calibrate conditional scores once, before CPU and device prefix products.
+            logits = self.model.model.confidence_head(
+                hidden, markov_embeds.flatten(0, 1)
+            ).view(shape)
+            scores = logits.float() / temperature[: shape[-1]]
+            return torch.sigmoid(scores.clamp(-60.0, 60.0))
         confidence = self.model.compute_confidence(hidden, markov_embeds.flatten(0, 1))
         return confidence.view(shape)
 
@@ -477,13 +562,13 @@ class DSparkSpeculator(DFlashSpeculator):
             prev = draft_sampled_i
 
         if self.use_confidence_head:
-            confidence = self.model.compute_confidence(
+            confidence = self._confidence(
                 sample_hidden,
-                torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
+                torch.stack(confidence_markov_embeds, dim=1),
+                torch.Size((num_reqs, n_spec)),
             )
-            self.draft_token_confidence_probs[:num_reqs] = confidence.view(
-                num_reqs, n_spec
-            )
+            assert confidence is not None
+            self.draft_token_confidence_probs[:num_reqs] = confidence
 
     def _generate_draft(
         self,

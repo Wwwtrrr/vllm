@@ -3,12 +3,13 @@
 
 import copy
 import functools
+import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
-from pydantic import Field, SkipValidation, field_validator, model_validator
+from pydantic import Field, PositiveInt, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
@@ -629,6 +630,62 @@ class SpeculativeConfig:
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
 
+    deepinfer_fuse_greedy_draft_bias: bool = False
+    """Fuse BF16 Markov bias addition into the greedy DSpark reduction on Ascend."""
+
+    deepinfer_shard_greedy_drafts: bool = False
+    """Shard DeepInfer's greedy DSpark draft sampling across Ascend TP ranks."""
+
+    deepinfer_draft_graph_request_stride: int | None = Field(default=None, ge=1)
+    """Add draft-only FULL graph request sizes without changing the proposal width."""
+
+    deepinfer_min_draft_width: int | None = Field(default=None, ge=1)
+    """Optional shorter DeepInfer proposal width selected before the draft forward."""
+
+    deepinfer_adaptive_verification: bool = False
+    """Use the DeepInfer DSpark budget and online latency correction."""
+
+    deepinfer_confidence_temperature: float | tuple[float, ...] | None = None
+    """DSpark confidence logit temperature, scalar or one value per position.
+    Independent of generation temperature. None keeps the original head."""
+
+    deepinfer_mixed_marginal_costs: bool = False
+    """Calibrate mixed-step verification increments from comparable events.
+    Requires deepinfer_mixed_online_costs."""
+
+    deepinfer_mixed_online_costs: bool = False
+    """Learn a separate step cost for DSpark mixed prefill/decode batches.
+    Requires DeepInfer verification with mixed scheduling (single DP)."""
+
+    deepinfer_graph_delta_costs: bool = False
+    """Calibrate adjacent graph price differences on consecutive decode steps.
+    This optional cost policy leaves confidence scores and graph shapes intact."""
+
+    deepinfer_local_graph_costs: bool = False
+    """Use graph-local forward timing residuals within the observed range
+    for DeepInfer verification. Sparse graphs use the global correction."""
+
+    deepinfer_budget_throughput_tolerance: float = Field(
+        default=0.0, ge=0.0, lt=1.0
+    )
+    """Prefer the largest verification budget within this fraction of the best
+    predicted throughput. Zero uses the original strict maximizer."""
+
+    deepinfer_separate_prefill_decode: bool = False
+    """Split prefill and decode with either DSpark adaptive verification policy."""
+
+    deepinfer_prefill_intervals: tuple[PositiveInt, PositiveInt] | None = None
+    """Decode-step periods for the two prefill checks in split scheduling.
+    None uses 70 and 100. On a single DP rank either period allows a KV check.
+    """
+
+    deepinfer_use_framework_sampling: bool = False
+    """Reuse the framework draft sampler with the DeepInfer budget."""
+
+    @property
+    def use_deepinfer_sampling(self) -> bool:
+        return self.deepinfer_adaptive_verification and not self.deepinfer_use_framework_sampling
+
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
     to only store the drafter's context K/V, which the decode instance reads:
@@ -754,6 +811,16 @@ class SpeculativeConfig:
             "synthetic_acceptance_rates",
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
+            "deepinfer_adaptive_verification",
+            "deepinfer_confidence_temperature",
+            "deepinfer_local_graph_costs",
+            "deepinfer_graph_delta_costs",
+            "deepinfer_mixed_marginal_costs",
+            "deepinfer_mixed_online_costs",
+            "deepinfer_budget_throughput_tolerance",
+            "deepinfer_separate_prefill_decode",
+            "deepinfer_prefill_intervals",
+            "deepinfer_use_framework_sampling",
             "draft_sample_method",
             "dspark_draft_topk",
             "xpress_topc",
@@ -767,6 +834,14 @@ class SpeculativeConfig:
         # state.
         factors["uses_aux_hidden_states"] = self.uses_aux_hidden_states
         factors["speculator"] = normalize_value(self.speculator_config.hash_factors())
+        if self.deepinfer_adaptive_verification:
+            factors["deepinfer_adaptive_verification"] = True
+            if self.deepinfer_confidence_temperature is not None:
+                factors["deepinfer_confidence_temperature"] = normalize_value(
+                    self.deepinfer_confidence_temperature
+                )
+            if self.deepinfer_use_framework_sampling:
+                factors["deepinfer_use_framework_sampling"] = True
         if self.resolved_draft_num_redundant_experts is not None:
             factors["resolved_draft_num_redundant_experts"] = (
                 self.resolved_draft_num_redundant_experts
@@ -1532,6 +1607,79 @@ class SpeculativeConfig:
                     f"{option} is not supported with speculative method "
                     f"{self.custom_method or self.method!r}."
                 )
+        temperature = self.deepinfer_confidence_temperature
+        if temperature is not None:
+            if not self.deepinfer_adaptive_verification or self.method != "dspark":
+                raise ValueError(
+                    "deepinfer_confidence_temperature requires DeepInfer DSpark."
+                )
+            if isinstance(temperature, tuple) and (
+                len(temperature) != self.num_speculative_tokens
+            ):
+                raise ValueError(
+                    "Provide one confidence temperature per speculative position."
+                )
+            values = temperature if isinstance(temperature, tuple) else (temperature,)
+            if not all(math.isfinite(t) and t > 0 for t in values):
+                raise ValueError("Confidence temperatures must be positive and finite.")
+        if self.deepinfer_mixed_marginal_costs and not self.deepinfer_mixed_online_costs:
+            raise ValueError(
+                "deepinfer_mixed_marginal_costs requires deepinfer_mixed_online_costs."
+            )
+        if self.deepinfer_mixed_online_costs and (
+            not self.deepinfer_adaptive_verification
+            or self.deepinfer_separate_prefill_decode
+        ):
+            raise ValueError(
+                "deepinfer_mixed_online_costs requires DeepInfer verification "
+                "and mixed prefill/decode scheduling."
+            )
+        if self.deepinfer_graph_delta_costs and (
+            not self.deepinfer_adaptive_verification or self.deepinfer_local_graph_costs
+        ):
+            raise ValueError(
+                "deepinfer_graph_delta_costs requires DeepInfer adaptive verification "
+                "with deepinfer_local_graph_costs disabled."
+            )
+        if self.deepinfer_local_graph_costs and not self.deepinfer_adaptive_verification:
+            raise ValueError(
+                "deepinfer_local_graph_costs requires deepinfer_adaptive_verification."
+            )
+        if (
+            self.deepinfer_budget_throughput_tolerance
+            and not self.deepinfer_adaptive_verification
+        ):
+            raise ValueError(
+                "deepinfer_budget_throughput_tolerance requires "
+                "deepinfer_adaptive_verification."
+            )
+        if self.deepinfer_separate_prefill_decode and not (
+            self.deepinfer_adaptive_verification
+            or (
+                self.method == "dspark"
+                and self.enable_adaptive_verification
+                and not self.prefill_context_kv_only
+                and self.rejection_sample_method == "standard"
+            )
+        ):
+            raise ValueError(
+                "deepinfer_separate_prefill_decode requires a DSpark decode "
+                "instance with adaptive verification and standard rejection sampling."
+            )
+        if self.deepinfer_use_framework_sampling and not self.deepinfer_adaptive_verification:
+            raise ValueError("deepinfer_use_framework_sampling requires deepinfer_adaptive_verification.")
+        if self.deepinfer_adaptive_verification:
+            if self.method != "dspark" or self.prefill_context_kv_only:
+                raise ValueError(
+                    "deepinfer_adaptive_verification requires a DSpark decode instance."
+                )
+            if self.rejection_sample_method != "standard":
+                raise ValueError(
+                    "deepinfer_adaptive_verification requires standard rejection sampling."
+                )
+            self.enable_adaptive_verification = True
+            if self.use_deepinfer_sampling:
+                self.draft_sample_method = "probabilistic"
         config_cls.apply_options(self)
 
         if self.prefill_context_kv_only:

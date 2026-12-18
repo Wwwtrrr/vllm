@@ -23,6 +23,11 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.spec_decode.deepinfer import (
+    DeepInferConfidenceHistory,
+    DeepInferVerificationCosts,
+)
+from vllm.v1.worker.gpu.spec_decode.deepinfer_mixed import MixedLoad
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
@@ -32,6 +37,15 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
+
+
+def _select_verification_index(throughput: np.ndarray, tolerance: float) -> int:
+    """Select from candidates ordered by increasing verification budget."""
+    best = int(np.argmax(throughput))
+    if tolerance == 0.0:
+        return best
+    threshold = throughput[best] * (1.0 - tolerance)
+    return int(np.flatnonzero(throughput >= threshold)[-1])
 
 
 def resolve_adaptive_cudagraph_mode(
@@ -233,6 +247,13 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        use_deepinfer: bool = False,
+        short_draft_width: int | None = None,
+        throughput_tolerance: float = 0.0,
+        local_graph_costs: bool = False,
+        graph_delta_costs: bool = False,
+        mixed_online_costs: bool = False,
+        mixed_marginal_costs: bool = False,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -246,6 +267,24 @@ class AdaptiveVerificationManager:
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        self.mixed_cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        self.mixed_dispatch = None
+        self.online_costs = (
+            DeepInferVerificationCosts(
+                local_graph_costs=local_graph_costs, graph_delta_costs=graph_delta_costs,
+                mixed_online_costs=mixed_online_costs,
+                mixed_marginal_costs=mixed_marginal_costs,
+            )
+            if use_deepinfer
+            else None
+        )
+        # Only the TP leader's observations can affect broadcast budgets.
+        self.collect_budget_stats = (
+            not use_deepinfer or get_tp_group().rank_in_group == 0
+        )
+        self._throughput_tolerance = throughput_tolerance
+        self.short_draft_width = short_draft_width
+        self.short_draft_recommended = False
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
@@ -276,7 +315,14 @@ class AdaptiveVerificationManager:
 
         # A ring of D2H slots, one per in-flight step, preserves stale inputs for
         # budget selection; budgets read the oldest, so its copy rarely blocks.
-        num_slots = max(2, max_concurrent_batches)
+        num_slots = max(2, max_concurrent_batches) if self.collect_budget_stats else 0
+        self.deepinfer_history = (
+            DeepInferConfidenceHistory(
+                max_num_reqs, self.num_speculative_steps, num_slots
+            )
+            if use_deepinfer and self.collect_budget_stats
+            else None
+        )
         self._stale_confidences = [
             CpuGpuBuffer(
                 max_num_reqs,
@@ -304,19 +350,32 @@ class AdaptiveVerificationManager:
         )
 
     def add_request(self, req_idx: int) -> None:
+        if not self.collect_budget_stats:
+            return
+        if self.deepinfer_history is not None:
+            self.deepinfer_history.reset(req_idx)
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         for i, resets in enumerate(self._pending_resets):
             if i != self._stale_idx:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
-    def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
+    def batches_to_profile(
+        self, capture_sizes: list[int], *, for_mixed: bool = False
+    ) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
 
         Run these inside StepTimingCollector.collect(), then hand the block's
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        if self.online_costs is not None and not for_mixed:
+            self.online_costs.graph_sizes = sorted(capture_sizes)
+            # DeepInfer profiles one warmup and five measurements per graph.
+            for num_tokens in reversed(capture_sizes):
+                for _ in range(1 + _PROFILE_REPLAYS):
+                    yield {"num_tokens": num_tokens, "context_len": 1}
+            return
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
@@ -334,7 +393,11 @@ class AdaptiveVerificationManager:
                     "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
                 }
 
-    def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
+    def set_initial_cost_curves(
+        self, samples: list[StepTimingSample], *, for_mixed: bool = False
+    ) -> None:
+        use_online_costs = self.online_costs is not None and not for_mixed
+
         def median_curve(
             points: Iterable[tuple[int, float]],
         ) -> list[tuple[int, float]]:
@@ -347,18 +410,40 @@ class AdaptiveVerificationManager:
         # still launching kernels, opening gaps between the drafter's events),
         # and request counts — unlike token counts — collide across execution
         # modes, so only graph-replay samples may price the draft curve.
-        draft_curve = median_curve(
-            (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
-        )
-        verify_curve = median_curve(
-            (s.num_target_tokens, s.forward_ms) for s in samples
-        )
-        self.set_cost_curves(draft_curve, verify_curve)
+        if use_online_costs:
+            # DeepInfer estimates draft latency from completed live steps.
+            draft_curve = [(1, 0.0)]
+        else:
+            draft_curve = median_curve(
+                (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+            )
+        if use_online_costs:
+            assert self.online_costs is not None
+            by_graph: defaultdict[int, list[float]] = defaultdict(list)
+            for sample in samples:
+                if sample.full_cudagraph:
+                    by_graph[sample.num_target_tokens].append(sample.forward_ms)
+            verify_curve = []
+            for size in self.online_costs.graph_sizes:
+                timings = by_graph[size]
+                if len(timings) != 1 + _PROFILE_REPLAYS:
+                    raise RuntimeError(f"DeepInfer could not profile capture size {size}.")
+                trimmed = sorted(timings[1:])[1:-1]
+                verify_curve.append((size, float(np.float32(sum(trimmed) / len(trimmed)))))
+        else:
+            verify_curve = median_curve(
+                (s.num_target_tokens, s.forward_ms) for s in samples
+            )
+        self.set_cost_curves(draft_curve, verify_curve, for_mixed=for_mixed)
+        if use_online_costs:
+            logger.info("DeepInfer-style DSpark verification is enabled.")
 
     def set_cost_curves(
         self,
         draft_curve: list[tuple[int, float]],
         verify_curve: list[tuple[int, float]],
+        *,
+        for_mixed: bool = False,
     ) -> None:
         draft_curve, verify_curve = get_tp_group().broadcast_object(
             (draft_curve, verify_curve), src=0
@@ -369,20 +454,47 @@ class AdaptiveVerificationManager:
                 "`enable_adaptive_verification=false` in the speculative config to "
                 "verify a fixed number of drafts instead."
             )
-        self.cost_tables = build_cost_tables_from_curves(
+        cost_tables = build_cost_tables_from_curves(
             draft_curve,
             verify_curve,
             self.req_states.max_num_reqs,
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
+        if for_mixed:
+            self.mixed_cost_tables = cost_tables
+            if (
+                self.collect_budget_stats
+                and self.online_costs is not None
+                and self.online_costs.mixed is not None
+            ):
+                assert self.mixed_dispatch is not None
+                self.online_costs.mixed.configure(
+                    self.req_states.max_num_batched_tokens,
+                    self._cudagraph_limit,
+                    self.mixed_dispatch,
+                    verify_curve,
+                    draft_curve,
+                    static_costs=cost_tables,
+                )
+            return
+        self.cost_tables = cost_tables
+        if self.online_costs is not None:
+            # DeepInfer uses the measured points as-is, even if the curve is
+            # locally non-monotonic. The baseline table smooths those points.
+            self.online_costs.target_ms = np.zeros(self._cudagraph_limit + 1)
+            for graph_size, forward_ms in verify_curve:
+                self.online_costs.target_ms[graph_size] = forward_ms
         logger.debug("DSpark cost tables: %s", self.cost_tables)
 
     def record_confidences(
-        self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+        self, confidence_probs: torch.Tensor, input_batch: "InputBatch",
+        *, proposal_width: int | None = None,
     ) -> None:
         """Publish this step's raw confidences for the ranking kernel and start
         copying them to the CPU, where a later step's budget reads them."""
+        if not self.collect_budget_stats:
+            return
         num_reqs = input_batch.num_reqs
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
@@ -390,6 +502,13 @@ class AdaptiveVerificationManager:
         if resets := self._pending_resets[ready_idx]:
             self._stale_confidences[ready_idx].np[resets] = 1.0
             resets.clear()
+        if self.deepinfer_history is not None:
+            self.deepinfer_history.completed(
+                ready_idx, self._stale_confidences[ready_idx].np
+            )
+            self.deepinfer_history.submitted(
+                self._stale_idx, input_batch.idx_mapping_np[:num_reqs], proposal_width
+            )
         # The oldest step's copy has landed: budgets read it, this step
         # overwrites the slot they were reading before.
         self._stale_idx, write_idx = ready_idx, self._stale_idx
@@ -428,36 +547,126 @@ class AdaptiveVerificationManager:
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
         slots = np.fromiter(
             map(self.req_states.req_id_to_index.__getitem__, req_ids),
-            dtype=np.int32,
-            count=num_reqs,
+            dtype=np.int32, count=num_reqs,
         )
-        stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
-        survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
-        steps = np.arange(self.num_speculative_steps)
-        valid = steps[None, :] < scheduled_drafts[:, None]
-        scores = np.sort(survival_probability[valid])[::-1]
         num_non_draft_tokens_total = int(num_non_draft_tokens.sum())
         max_draft_budget = min(
             int(scheduled_drafts.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
-        scores = scores[:max_draft_budget]
-        draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_sampling_requests = np.count_nonzero(
-            self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
-            >= self.req_states.prefill_len.np[slots]
-        )
-        num_tokens_to_estimated_accepted_tokens = np.concatenate(
-            ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
-        )
-        costs = (
-            draft_cost_ms[len(req_ids)]
-            + verify_cost_ms[
-                num_non_draft_tokens_total : num_non_draft_tokens_total
-                + max_draft_budget
-                + 1
-            ]
-        )
+        draft_budget = max_draft_budget
+        short_draft_recommended = False
+        candidates = costs = None
+        profiled_costs = self.cost_tables if self.online_costs is None else None
+        mixed_load = None
+        mixed = self.online_costs.mixed if self.online_costs is not None else None
+        if (
+            self.online_costs is not None
+            and self.collect_budget_stats
+            and max_draft_budget
+        ):
+            # Use the runner's prompt-chunk flags for online mixed pricing.
+            # The upper-bound CPU mirror can be ahead of a partial prompt.
+            computed = (
+                self.req_states.num_computed_prefill_tokens
+                if mixed is not None else self.req_states.num_computed_tokens_np
+            )
+            prefill = computed[slots] < self.req_states.prefill_len.np[slots]
+            if np.all(num_non_draft_tokens == 1) and not prefill.any():
+                budgets, online_costs = self.online_costs.costs(
+                    num_non_draft_tokens_total, max_draft_budget, num_reqs,
+                )
+                if budgets.size:
+                    draft_budget = int(budgets[0])
+                    if budgets[-1] != draft_budget:
+                        candidates, costs = budgets, online_costs
+            elif mixed is not None and prefill.any() and not prefill.all():
+                context = self.req_states.num_computed_tokens_np[slots[~prefill]]
+                q = num_non_draft_tokens[prefill].astype(np.int64)
+                computed_prefill = self.req_states.num_computed_prefill_tokens[slots[prefill]]
+                mixed_load = MixedLoad(
+                    num_reqs,
+                    int(q.sum()),
+                    int(context.mean()),
+                    int(np.dot(q, 2 * computed_prefill.astype(np.int64) + q)),
+                    int(context.size),
+                )
+            else:
+                profiled_costs = self.mixed_cost_tables
+
+        if (
+            profiled_costs is not None
+            or candidates is not None
+            or mixed_load is not None
+        ):
+            stale_confidences = (
+                self.deepinfer_history.previous_for_budget(slots)
+                if self.deepinfer_history is not None
+                else self._stale_confidences[self._stale_idx].np[slots]
+            )
+            survival_probability = np.cumprod(
+                stale_confidences, axis=1,
+                dtype=np.float32 if candidates is not None else np.float64,
+            )
+            steps = np.arange(self.num_speculative_steps)
+            valid = steps[None, :] < scheduled_drafts[:, None]
+            scores = np.sort(survival_probability[valid])[::-1][:max_draft_budget]
+            if candidates is not None:
+                assert costs is not None
+                benefits = np.cumsum(
+                    np.concatenate((np.array([num_reqs], dtype=np.float32), scores)),
+                    dtype=np.float32,
+                )
+                best = _select_verification_index(
+                    benefits[candidates] / costs, self._throughput_tolerance
+                )
+                draft_budget = int(candidates[best])
+            else:
+                num_sampling_requests = np.count_nonzero(
+                    self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
+                    >= self.req_states.prefill_len.np[slots]
+                )
+                benefits = np.concatenate(
+                    ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
+                )
+                if mixed_load is not None:
+                    assert mixed is not None
+                    costs = mixed.prices(
+                        mixed_load, num_non_draft_tokens_total, max_draft_budget
+                    )
+                else:
+                    assert profiled_costs is not None
+                    draft_cost_ms, verify_cost_ms = profiled_costs
+                    costs = draft_cost_ms[num_reqs] + verify_cost_ms[
+                        num_non_draft_tokens_total :
+                        num_non_draft_tokens_total + max_draft_budget + 1
+                    ]
+                throughput = benefits / costs
+                if self.online_costs is None:
+                    draft_budget = int(np.argmax(throughput))
+                else:
+                    draft_budget = _select_verification_index(
+                        throughput, self._throughput_tolerance
+                    )
+                if mixed_load is not None:
+                    assert mixed is not None
+                    mixed.select(
+                        mixed_load, num_non_draft_tokens_total, draft_budget,
+                        costs[draft_budget],
+                    )
+
+            short_width = self.short_draft_width
+            if short_width is not None and draft_budget:
+                full_proposals = np.count_nonzero(scheduled_drafts > short_width)
+                if full_proposals >= 8:
+                    # Count even tied suffixes as potential uses of the wider draft.
+                    cutoff = scores[draft_budget - 1]
+                    useful_tail = np.count_nonzero(
+                        valid[:, short_width:]
+                        & (survival_probability[:, short_width:] >= cutoff)
+                    )
+                    short_draft_recommended = useful_tail * 8 <= full_proposals
+
         num_drafts_per_req = {
             req_id: int(num_drafts)
             for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
@@ -466,9 +675,14 @@ class AdaptiveVerificationManager:
             req_id: int(num_tokens)
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
         # Rank-local confidences must not select different TP execution sizes.
-        draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
+        tp_group = get_tp_group()
+        if self.short_draft_width is None:
+            draft_budget = tp_group.broadcast_object(draft_budget, src=0)
+        else:
+            draft_budget, self.short_draft_recommended = tp_group.broadcast_object(
+                (draft_budget, short_draft_recommended), src=0
+            )
         self._batch_budget = (
             num_drafts_per_req,
             num_non_draft_tokens_per_req,
@@ -545,15 +759,18 @@ class AdaptiveVerificationManager:
         if draft_budget == 0:
             capacities.zero_()
         else:
-            async_tensor_h2d(scheduled_drafts, out=capacities)
-            if draft_budget < int(scheduled_drafts.sum()):
-                assign_draft_token_budget(
-                    self._confidence_probs,
-                    idx_mapping,
-                    capacities,
-                    draft_budget,
-                    self._draft_survival,
-                )
+            if draft_budget == int(scheduled_drafts.sum()):
+                async_tensor_h2d(scheduled_drafts, out=capacities)
+            else:
+                if self.collect_budget_stats:
+                    async_tensor_h2d(scheduled_drafts, out=capacities)
+                    assign_draft_token_budget(
+                        self._confidence_probs,
+                        idx_mapping,
+                        capacities,
+                        draft_budget,
+                        self._draft_survival,
+                    )
                 # Equal totals alone do not ensure identical request boundaries.
                 get_tp_group().broadcast(capacities, src=0)
 
@@ -610,6 +827,13 @@ def maybe_create_adaptive_verification_manager(
     if not enable_adaptive_verification:
         return None
 
+    if (
+        vllm_config.speculative_config
+        and vllm_config.speculative_config.deepinfer_adaptive_verification
+        and vllm_config.parallel_config.data_parallel_size != 1
+    ):
+        raise ValueError("DeepInfer adaptive verification currently requires DP=1.")
+
     # The selector rejects unsupported backends, but models that
     # hard-wire theirs (e.g. DeepSeek-V4) never go through it.
     backend = get_query_lens_mismatch_unsupported_backend(
@@ -656,4 +880,30 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        short_draft_width=(
+            vllm_config.speculative_config.deepinfer_min_draft_width
+            if vllm_config.speculative_config else None
+        ),
+        mixed_marginal_costs=bool(
+            getattr(vllm_config.speculative_config, "deepinfer_mixed_marginal_costs", False)
+        ),
+        mixed_online_costs=bool(
+            getattr(vllm_config.speculative_config, "deepinfer_mixed_online_costs", False)
+        ),
+        graph_delta_costs=bool(
+            getattr(vllm_config.speculative_config, "deepinfer_graph_delta_costs", False)
+        ),
+        local_graph_costs=bool(
+            vllm_config.speculative_config
+            and vllm_config.speculative_config.deepinfer_local_graph_costs
+        ),
+        throughput_tolerance=(
+            vllm_config.speculative_config.deepinfer_budget_throughput_tolerance
+            if vllm_config.speculative_config
+            else 0.0
+        ),
+        use_deepinfer=bool(
+            vllm_config.speculative_config
+            and vllm_config.speculative_config.deepinfer_adaptive_verification
+        ),
     )

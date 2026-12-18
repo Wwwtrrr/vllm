@@ -1254,12 +1254,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
-        with self.step_timing.collect() as timings:
-            for batch in self.adaptive_verification.batches_to_profile(
-                self.cudagraph_manager.captured_token_counts()
-            ):
-                self._dummy_run(**batch, skip_eplb=True)
-        self.adaptive_verification.set_initial_cost_curves(timings)
+        manager = self.adaptive_verification
+        capture_sizes = self.cudagraph_manager.captured_token_counts()
+        if manager.online_costs is not None and manager.online_costs.mixed is not None:
+            manager.mixed_dispatch = self.cudagraph_manager.dispatch
+        profile_modes = (False, True) if manager.online_costs is not None else (False,)
+        for for_mixed in profile_modes:
+            with self.step_timing.collect() as timings:
+                for batch in manager.batches_to_profile(
+                    capture_sizes, for_mixed=for_mixed
+                ):
+                    self._dummy_run(**batch, skip_eplb=True)
+            manager.set_initial_cost_curves(timings, for_mixed=for_mixed)
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
@@ -2175,6 +2181,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        online_costs = (
+            self.adaptive_verification.online_costs
+            if (
+                self.adaptive_verification is not None
+                and self.adaptive_verification.collect_budget_stats
+                and not dummy_run
+            )
+            else None
+        )
+        if online_costs is not None:
+            online_costs.begin_forward(
+                input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL,
+                mode=batch_desc.cg_mode.name,
+            )
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2227,6 +2247,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if online_costs is not None:
+            online_costs.end_forward()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2335,6 +2357,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        online_costs = (
+            self.adaptive_verification.online_costs
+            if (
+                self.adaptive_verification is not None
+                and self.adaptive_verification.collect_budget_stats
+            )
+            else None
+        )
+        if online_costs is not None:
+            online_costs.begin_sample()
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
@@ -2441,6 +2473,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            adaptive = self.adaptive_verification
+            if adaptive is not None and adaptive.short_draft_width is not None:
+                self.speculator.short_draft_recommended = adaptive.short_draft_recommended
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2458,16 +2493,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            if online_costs is not None:
+                online_costs.end_sample()
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
                 )
+            proposed_width = getattr(self.speculator, "last_proposed_width", None)
+            if proposed_width is not None:
+                num_spec_tokens = min(num_spec_tokens, proposed_width)
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
+                proposal_width = {}
+                if proposed_width is not None and 0 < proposed_width < self.num_speculative_steps:
+                    proposal_width["proposal_width"] = proposed_width
                 self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
+                    self.speculator.draft_token_confidence_probs, input_batch, **proposal_width
                 )
 
         if self.num_speculative_steps > 0:
