@@ -675,8 +675,10 @@ class SpeculativeConfig:
     """Split prefill and decode with either DSpark adaptive verification policy."""
 
     deepinfer_prefill_intervals: tuple[PositiveInt, PositiveInt] | None = None
-    """Decode-step periods for the two prefill checks in split scheduling.
-    None uses 70 and 100. On a single DP rank either period allows a KV check.
+    """Optional decode-step periods for split scheduling. By default, check
+    after 16 decode steps and every 8 thereafter. Refill below 75% of active
+    capacity or when all pending requests fit. Explicit periods replace this
+    policy and allow prefill on multiples of either period.
     """
 
     deepinfer_use_framework_sampling: bool = False
