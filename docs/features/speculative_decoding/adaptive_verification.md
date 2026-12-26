@@ -79,6 +79,28 @@ vLLM's draft random stream.
 The flag defaults to `false`. To run standard adaptive verification, set
 `enable_adaptive_verification: true` and leave the DeepInfer-style flag off.
 
+## Split prefill and decode
+
+Set `deepinfer_separate_prefill_decode: true` in the speculative configuration
+to schedule prefill and decode in separate iterations on the same engine.
+Mixed scheduling remains the default.
+
+With decode work in flight, the scheduler checks for a refill after 16
+consecutive decode iterations and every 8 iterations thereafter. It starts
+a new prefill phase when slots are available and either the running batch is below
+75% of active capacity or the remaining queue fits in the available slots.
+For example, with 128 slots and 96 running requests, 32 waiting requests
+fit, but 33 wait for another check. The KV cache must be at most 90% full.
+
+A prefill iteration resets the counter. Consecutive prompt chunks can run
+without waiting another 16 iterations. At a check, an interrupted chunk can
+resume even with no free slots. That prefill phase can also use any spare
+capacity for new prompts. Sessions awaiting streaming input reserve slots
+but do not count as pending prompts. If there is no decode work, prefill
+can proceed immediately. To use fixed periods instead of the batch-size
+rule, set `deepinfer_prefill_intervals` to a pair such as `[70, 100]`.
+Multiples of either period then trigger a check.
+
 ## Tuning the cost profile
 
 Step costs are profiled against a synthetic KV context, 8192 tokens by default. Deployments serving much longer contexts may want to raise it so the profiled step reads a more realistic amount of cache (this matters a bit less for sparse attention models like DeepSeek-v4 since the cheap indexer is the main cost that scales with context length).

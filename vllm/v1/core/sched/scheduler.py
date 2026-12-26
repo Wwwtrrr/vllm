@@ -99,8 +99,9 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
-# Defaults from DeepInfer's single-engine prefill cadence and watermark.
-_DEEPINFER_PREFILL_INTERVALS = (70, 100)
+_DEEPINFER_REFILL_FIRST = 16
+_DEEPINFER_REFILL_STRIDE = 8
+_DEEPINFER_REFILL_THRESHOLD = 0.75
 _DEEPINFER_PREFILL_KV_WATERMARK = 0.9
 
 
@@ -437,9 +438,8 @@ class Scheduler(SchedulerInterface):
             speculative_config is not None
             and speculative_config.deepinfer_separate_prefill_decode
         )
-        self._deepinfer_prefill_intervals = (
-            getattr(speculative_config, "deepinfer_prefill_intervals", None)
-            or _DEEPINFER_PREFILL_INTERVALS
+        self._deepinfer_prefill_intervals = getattr(
+            speculative_config, "deepinfer_prefill_intervals", None
         )
         self._deepinfer_decode_steps = 0
         self.scheduler_reserve_full_isl = (
@@ -825,18 +825,30 @@ class Scheduler(SchedulerInterface):
         if separate_phases:
             running_prefill = any(r.is_prefill_chunk for r in self.running)
             running_decode = any(not r.is_prefill_chunk for r in self.running)
-            can_admit_prefill = (
-                num_running + self.num_waiting_for_streaming_input
-                < self.max_num_active_reqs
-                and (
-                    bool(self.kv_holding_waiting)
-                    or (num_waiting > 0 and self._pause_state == PauseState.UNPAUSED)
+            capacity = self.max_num_active_reqs
+            # Streaming sessions awaiting input already occupy active slots.
+            free_slots = capacity - num_running - self.num_waiting_for_streaming_input
+            pending = num_waiting - self.num_waiting_for_streaming_input
+            can_admit_prefill = free_slots > 0 and (
+                bool(self.kv_holding_waiting)
+                or (pending > 0 and self._pause_state == PauseState.UNPAUSED)
+            )
+            steps = self._deepinfer_decode_steps
+            intervals = self._deepinfer_prefill_intervals
+            if intervals is None:
+                # Keep consecutive prefills together. A deferred chunk already
+                # owns a slot, so it can resume even when the batch is full.
+                prefill_due = steps == 0 or (
+                    steps >= _DEEPINFER_REFILL_FIRST
+                    and steps % _DEEPINFER_REFILL_STRIDE == 0
+                    and (
+                        running_prefill
+                        or num_running < _DEEPINFER_REFILL_THRESHOLD * capacity
+                        or pending <= free_slots
+                    )
                 )
-            )
-            prefill_due = any(
-                self._deepinfer_decode_steps % interval == 0
-                for interval in self._deepinfer_prefill_intervals
-            )
+            else:
+                prefill_due = any(steps % period == 0 for period in intervals)
             prefill_phase = not running_decode or (
                 (running_prefill or can_admit_prefill)
                 and prefill_due

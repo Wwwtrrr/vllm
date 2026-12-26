@@ -1884,9 +1884,14 @@ def deepinfer_phase_scheduler(tmp_path):
     return scheduler
 
 
-def test_deepinfer_separates_chunked_prefill_and_decode(deepinfer_phase_scheduler):
+@pytest.mark.parametrize("paused_steps", [0, 16])
+def test_deepinfer_separates_chunked_prefill_and_decode(
+    deepinfer_phase_scheduler, paused_steps
+):
     scheduler = deepinfer_phase_scheduler
-    (decode,) = create_requests(num_requests=1, num_tokens=4, req_ids=["decode"])
+    (decode,) = create_requests(
+        num_requests=1, num_tokens=4, max_tokens=32, req_ids=["decode"]
+    )
     scheduler.add_request(decode)
     output = scheduler.schedule()
     scheduler.update_from_output(output, create_model_runner_output([decode]))
@@ -1908,15 +1913,103 @@ def test_deepinfer_separates_chunked_prefill_and_decode(deepinfer_phase_schedule
     )
     assert prompt.is_prefill_chunk
 
-    scheduler._deepinfer_decode_steps = 69
-    output = scheduler.schedule()
-    assert set(output.num_scheduled_tokens) == {"decode"}
-    assert scheduler._deepinfer_decode_steps == 70
-    scheduler.update_from_output(output, create_model_runner_output([decode]))
+    if paused_steps:
+        # Defer the chunk once, then resume at the first refill opportunity
+        # even though there are no new requests waiting for admission.
+        pool = scheduler.kv_cache_manager.block_pool
+        blocks = pool.get_new_blocks(int(pool.num_gpu_blocks * 0.91))
+        for step in range(paused_steps):
+            output = scheduler.schedule()
+            assert set(output.num_scheduled_tokens) == {"decode"}
+            scheduler.update_from_output(output, create_model_runner_output([decode]))
+            if step == 0:
+                pool.free_blocks(blocks)
 
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {"prompt": 30}
     assert scheduler._deepinfer_decode_steps == 0
+
+
+@pytest.mark.parametrize(
+    "arrival,refill_at,intervals",
+    [
+        (1, 16, None),
+        (17, 24, None),
+        (69, 72, None),
+        (99, 104, None),
+        (69, 70, (70, 100)),
+        (99, 100, (70, 100)),
+    ],
+)
+def test_deepinfer_refill_window(
+    deepinfer_phase_scheduler, arrival, refill_at, intervals
+):
+    scheduler = deepinfer_phase_scheduler
+    if intervals is not None:
+        scheduler._deepinfer_prefill_intervals = intervals
+    (decode,) = create_requests(
+        num_requests=1, num_tokens=4, max_tokens=120, req_ids=["decode"]
+    )
+    scheduler.add_request(decode)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output([decode]))
+    for step in range(refill_at):
+        if step == arrival:
+            (prompt,) = create_requests(
+                num_requests=1, num_tokens=4, req_ids=["prompt"]
+            )
+            scheduler.add_request(prompt)
+        output = scheduler.schedule()
+        assert set(output.num_scheduled_tokens) == {"decode"}
+        scheduler.update_from_output(output, create_model_runner_output([decode]))
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prompt": 4}
+    assert scheduler._deepinfer_decode_steps == 0
+
+
+@pytest.mark.parametrize(
+    "running,waiting,idle_session,admitted",
+    [
+        (11, 6, False, 5),
+        (12, 5, False, 0),
+        (12, 4, False, 4),
+        (16, 1, False, 0),
+        (12, 3, True, 3),
+        (12, 4, True, 0),
+    ],
+)
+def test_deepinfer_refill_capacity(
+    deepinfer_phase_scheduler, running, waiting, idle_session, admitted
+):
+    scheduler = deepinfer_phase_scheduler
+    assert scheduler.max_num_active_reqs == 16
+    if idle_session:
+        (session,) = create_requests(
+            num_requests=1, num_tokens=2, max_tokens=1, req_ids=["session"]
+        )
+        session.resumable = True
+        scheduler.add_request(session)
+        output = scheduler.schedule()
+        scheduler.update_from_output(output, create_model_runner_output([session]))
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    decodes = create_requests(num_requests=running, num_tokens=2, max_tokens=32)
+    for req in decodes:
+        scheduler.add_request(req)
+    # The initial prefill and 16 decode iterations.
+    for _ in range(17):
+        output = scheduler.schedule()
+        scheduler.update_from_output(output, create_model_runner_output(decodes))
+
+    ids = [f"prompt-{i}" for i in range(waiting)]
+    for req in create_requests(num_requests=waiting, num_tokens=2, req_ids=ids):
+        scheduler.add_request(req)
+    output = scheduler.schedule()
+    if admitted:
+        assert set(output.num_scheduled_tokens) == set(ids[:admitted])
+    else:
+        assert set(output.num_scheduled_tokens) == {r.request_id for r in decodes}
 
 
 def test_deepinfer_failed_prefill_admission_retries_decode(
