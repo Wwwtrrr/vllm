@@ -78,6 +78,7 @@ def architecture(layers=2, loops=2, reduced=False, norm=True, window=None):
         head_dim=4,
         max_position_embeddings=128,
         attention_dropout=0.0,
+        use_sliding_window=window is not None,
         sliding_window=window,
         layer_types=["full_attention" if window is None else "sliding_attention"]
         * layers,
@@ -526,11 +527,32 @@ class TreeCPUReplayBackend(CPUReplayBackend):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_packed_projections_preserve_logits_and_checkpoint_names(dtype):
+@pytest.mark.parametrize("native_hooks", [False, True])
+def test_packed_projections_preserve_logits_and_checkpoint_names(dtype, native_hooks):
     reference = make_model(architecture(2, 2, window=4)).to(dtype=dtype)
     optimized = copy.deepcopy(reference)
     keys = set(optimized.state_dict())
-    optimized.configure_inference(fused_projections=True)
+    add_calls, swiglu_calls = [], []
+
+    def add_rmsnorm(hidden, update, weight, epsilon):
+        add_calls.append(hidden.shape)
+        summed = hidden + update
+        normalized = summed.float()
+        normalized = normalized * torch.rsqrt(
+            normalized.square().mean(-1, keepdim=True) + epsilon
+        )
+        return summed, normalized.to(weight.dtype) * weight
+
+    def swiglu(packed):
+        swiglu_calls.append(packed.shape)
+        gate, up = packed.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
+
+    optimized.configure_inference(
+        fused_projections=True,
+        add_rms_norm=add_rmsnorm if native_hooks else None,
+        swiglu=swiglu if native_hooks else None,
+    )
     assert set(optimized.state_dict()) == keys
     context = torch.randn(1, 7, 16, dtype=dtype)
     anchor = torch.tensor([[3]])
@@ -547,13 +569,52 @@ def test_packed_projections_preserve_logits_and_checkpoint_names(dtype):
     torch.testing.assert_close(
         torch.cat(actual_logits, 1), torch.cat(expected_logits, 1)
     )
+    assert len(add_calls) == len(swiglu_calls) == (12 if native_hooks else 0)
     with torch.no_grad():
         reference.layers[0].self_attn.q_proj.weight.add_(0.1)
     optimized.load_weights(reference.state_dict().items())
+    assert optimized.layers[0].swiglu is (swiglu if native_hooks else None)
     torch.testing.assert_close(
         optimized.layers[0].self_attn._qkv_weight[:16],
         reference.layers[0].self_attn.q_proj.weight,
     )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("loops", [1, 2])
+def test_cached_rollout_batches_rope_and_trims_only_sliding_layers(static, loops):
+    config = architecture(2, loops, norm=False, window=4)
+    config["transformer_layer_config"]["layer_types"][1] = "full_attention"
+    model = make_model(config)
+    context = torch.randn(2, 11, 16)
+    lengths = torch.tensor([2, 9])
+    anchors = torch.tensor([[1], [3]])
+    positions = torch.arange(11)[None].expand(2, -1)
+    kv = model.prepare_context_kv(context, positions)
+    expected = model.propose_static(context, lengths, anchors, 5)
+    state = context[torch.arange(2), lengths - 1, None]
+    workspace = (
+        model.allocate_static_kv(2, 11, 5, dtype=context.dtype, device=context.device)
+        if static
+        else None
+    )
+    rope_calls, sliding_sizes, full_sizes = [], [], []
+    model.rotary_emb.register_forward_pre_hook(
+        lambda _, args: rope_calls.append(args[1].clone())
+    )
+    model.layers[0].self_attn.register_forward_pre_hook(
+        lambda _, args: sliding_sizes.append(args[1][0].size(-2))
+    )
+    model.layers[1].self_attn.register_forward_pre_hook(
+        lambda _, args: full_sizes.append(args[1][0].size(-2))
+    )
+    actual = model.propose_cached(state, kv, lengths, anchors, 5, workspace)
+    torch.testing.assert_close(actual, expected)
+    assert len(rope_calls) == 1
+    torch.testing.assert_close(rope_calls[0], lengths[:, None] + torch.arange(5))
+    assert sliding_sizes == [4] * (5 * loops)
+    assert full_sizes == [11] * (5 * loops)
 
 
 @pytest.mark.parametrize(
@@ -977,6 +1038,23 @@ def test_logits_match_real_training_code(
     torch.testing.assert_close(actual, expected)
     tolerance = {"atol": 2e-6, "rtol": 2e-5} if dtype == torch.float32 else {}
     torch.testing.assert_close(torch.cat(actual_logits, 1), logits, **tolerance)
+
+    def check_padded_rollout_logits():
+        actual = torch.cat(actual_logits, 1)
+        if dtype == torch.bfloat16 and window is not None:
+            # Changing the key count changes the BF16 SDPA reduction order.
+            # Check the candidate support and normalize errors by each row's scale.
+            finite = logits.isfinite()
+            assert torch.equal(actual.isfinite(), finite)
+            actual = actual.float().masked_fill(~finite, 0)
+            expected = logits.float().masked_fill(~finite, 0)
+            scale = expected.abs().amax(-1, keepdim=True).clamp_min(1e-12)
+            torch.testing.assert_close(
+                actual / scale, expected / scale, atol=0.03, rtol=0
+            )
+        else:
+            torch.testing.assert_close(actual, logits, **tolerance)
+
     # The same real training logits must hold with padded static graph inputs.
     actual_logits.clear()
     padded = torch.randn(1, 16, 16, dtype=dtype) * 100
@@ -984,7 +1062,7 @@ def test_logits_match_real_training_code(
     lengths = torch.tensor([9])
     actual = inference.propose_static(padded, lengths, anchor, steps)
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(torch.cat(actual_logits, 1), logits, **tolerance)
+    check_padded_rollout_logits()
     # FFN repeats must not allocate draft KV. Attention repeats must each
     # preserve their own KV history in the reused static workspace.
     actual_logits.clear()
@@ -995,7 +1073,7 @@ def test_logits_match_real_training_code(
         padded[:, 8:9], context_kvs, lengths, anchor, steps, workspace
     )
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(torch.cat(actual_logits, 1), logits, **tolerance)
+    check_padded_rollout_logits()
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

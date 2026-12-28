@@ -145,11 +145,28 @@ class LEagleRMSNorm(Qwen3RMSNorm):
     """Preserve training weight names while allowing a device fused kernel."""
 
     implementation = None
+    add_implementation = None
 
     def forward(self, hidden_states):
         if self.implementation is None:
             return super().forward(hidden_states)
         return self.implementation(hidden_states, self.weight, self.variance_epsilon)
+
+    def with_residual(self, hidden, update):
+        if update is not None:
+            if (
+                self.add_implementation is not None
+                and not torch.is_grad_enabled()
+                and hidden.dtype == update.dtype == self.weight.dtype
+            ):
+                try:
+                    return self.add_implementation(
+                        hidden, update, self.weight, self.variance_epsilon
+                    )
+                except NotImplementedError:
+                    pass
+            hidden = hidden + update
+        return hidden, self(hidden)
 
 
 class LEagleCandidateHead(nn.Module):
@@ -299,12 +316,21 @@ class LEagleAttention(nn.Module):
                 raise ValueError("Static draft KV is inference-only")
             draft, workspace = static_kv
             capacity = context_kv[0].shape[-2]
-            for storage, combined, current in zip(draft, workspace, (key, value)):
-                storage[:, :, draft_step : draft_step + 1].copy_(current)
-                combined[:, :, capacity : capacity + draft_step + 1].copy_(
-                    storage[:, :, : draft_step + 1]
+            if draft is None:
+                # A single visit owns the layer workspace for the entire rollout.
+                for combined, current in zip(workspace, (key, value)):
+                    start = capacity + draft_step
+                    combined[:, :, start : start + 1].copy_(current)
+                present = tuple(
+                    t[:, :, capacity : capacity + draft_step + 1] for t in workspace
                 )
-            present = tuple(t[:, :, : draft_step + 1] for t in draft)
+            else:
+                for storage, combined, current in zip(draft, workspace, (key, value)):
+                    storage[:, :, draft_step : draft_step + 1].copy_(current)
+                    combined[:, :, capacity : capacity + draft_step + 1].copy_(
+                        storage[:, :, : draft_step + 1]
+                    )
+                present = tuple(t[:, :, : draft_step + 1] for t in draft)
             key, value = (t[:, :, : capacity + draft_step + 1] for t in workspace)
         else:
             if past_kv is not None:
@@ -348,6 +374,8 @@ class LEagleDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
         self.ffn_loops = ffn_loops
+        self.uses_swiglu = config.hidden_act == "silu"
+        self.swiglu = None
         self.register_buffer("_gate_up_weight", None, persistent=False)
 
     def forward(
@@ -361,27 +389,38 @@ class LEagleDecoderLayer(nn.Module):
         draft_step=0,
     ):
         presents = []
+        update = None
         for repeat, past in enumerate(past_kvs):
-            output, present = self.self_attn(
-                self.input_layernorm(hidden),
+            hidden, normalized = self.input_layernorm.with_residual(hidden, update)
+            attention_kv = None
+            if static_kv is not None:
+                draft, workspace = static_kv
+                attention_kv = (None if draft is None else draft[repeat], workspace)
+            update, present = self.self_attn(
+                normalized,
                 context_kv,
                 position_embeddings,
                 past,
                 mask,
-                None if static_kv is None else (static_kv[0][repeat], static_kv[1]),
+                attention_kv,
                 draft_step,
             )
-            hidden = hidden + output
             presents.append(present)
         for _ in range(self.ffn_loops):
-            normalized = self.post_attention_layernorm(hidden)
+            hidden, normalized = self.post_attention_layernorm.with_residual(
+                hidden, update
+            )
             if self._gate_up_weight is None:
-                output = self.mlp(normalized)
+                update = self.mlp(normalized)
             else:
-                gate, up = F.linear(normalized, self._gate_up_weight).chunk(2, -1)
-                output = self.mlp.down_proj(self.mlp.act_fn(gate) * up)
-            hidden = hidden + output
-        return hidden, presents
+                gate_up = F.linear(normalized, self._gate_up_weight)
+                if self.swiglu is not None and not torch.is_grad_enabled():
+                    activated = self.swiglu(gate_up)
+                else:
+                    gate, up = gate_up.chunk(2, -1)
+                    activated = self.mlp.act_fn(gate) * up
+                update = self.mlp.down_proj(activated)
+        return hidden + update, presents
 
 
 class LEagleDraftModel(nn.Module):
@@ -411,6 +450,7 @@ class LEagleDraftModel(nn.Module):
             raise ValueError(f"Unsupported LEAGLE loop_mode={self.loop_mode!r}")
         self._stack_loops = self.num_loops if self.loop_mode == "full" else 1
         self._attention_loops = self.num_loops if self.loop_mode == "attn" else 1
+        self._single_attention_visit = self._stack_loops == self._attention_loops == 1
         ffn_loops = self.num_loops if self.loop_mode == "ffn" else 1
         self.norm_output = config["norm_output"]
         self.draft_vocab_size = config["draft_vocab_size"]
@@ -628,6 +668,7 @@ class LEagleDraftModel(nn.Module):
         past_draft_kv=None,
         static_kv=None,
         draft_step=0,
+        position_embeddings=None,
     ) -> LEagleForwardOutput:
         """Advance one draft token through every shared decoder loop.
 
@@ -644,6 +685,7 @@ class LEagleDraftModel(nn.Module):
             static_kv: Optional mutable inference workspace, separate from
                 the immutable tuple-cache API.
             draft_step: Current token offset within that inference workspace.
+            position_embeddings: Optional precomputed RoPE cos/sin for this token.
 
         Returns:
             Normalized hidden states for compute_logits, next recurrent state,
@@ -665,7 +707,9 @@ class LEagleDraftModel(nn.Module):
                 dim=-1,
             )
         )
-        rope = self.rotary_emb(hidden, positions)
+        rope = position_embeddings
+        if rope is None:
+            rope = self.rotary_emb(hidden, positions)
         next_kv = []
         for _ in range(self._stack_loops):
             for index, layer in enumerate(self.layers):
@@ -678,7 +722,12 @@ class LEagleDraftModel(nn.Module):
                     attention_masks[layer.self_attn.sliding_window],
                     None
                     if static_kv is None
-                    else (static_kv.draft[visits], static_kv.attention[index]),
+                    else (
+                        None
+                        if self._single_attention_visit
+                        else static_kv.draft[visits],
+                        static_kv.attention[index],
+                    ),
                     draft_step,
                 )
                 next_kv.extend(present)
@@ -692,12 +741,19 @@ class LEagleDraftModel(nn.Module):
 
     @torch.no_grad()
     def configure_inference(
-        self, *, fused_projections=False, rms_norm=None, grouped_decode=False
+        self,
+        *,
+        fused_projections=False,
+        rms_norm=None,
+        add_rms_norm=None,
+        swiglu=None,
+        grouped_decode=False,
     ):
         self._fused_projections = fused_projections
         for layer in self.layers:
             attention = layer.self_attn
             attention._grouped_decode = grouped_decode
+            layer.swiglu = swiglu if layer.uses_swiglu else None
             if fused_projections:
                 projections = (attention.q_proj, attention.k_proj, attention.v_proj)
                 attention._qkv_weight = torch.cat([p.weight for p in projections])
@@ -722,6 +778,7 @@ class LEagleDraftModel(nn.Module):
         for module in self.modules():
             if isinstance(module, LEagleRMSNorm):
                 module.implementation = rms_norm
+                module.add_implementation = add_rms_norm
 
     def prepare_context_kv(self, context, positions):
         rope = self.rotary_emb(context, positions)
@@ -739,47 +796,66 @@ class LEagleDraftModel(nn.Module):
         self, state, context_kvs, lengths, anchor, num_tokens, workspace=None
     ):
         """Batched rollout from projected target KV; synthetic KV is never promoted."""
+        if len(context_kvs) != len(self.layers):
+            raise ValueError("LEAGLE requires one context K/V pair per physical layer")
         batch = state.shape[0]
         capacity = context_kvs[0][0].shape[-2]
         positions = torch.arange(capacity, device=state.device)[None]
-        visible_context = positions < lengths[:, None]
+        context_positions = {}
+        cropped_kvs = []
+        for layer, (key, value) in zip(self.layers, context_kvs):
+            window = layer.self_attn.sliding_window
+            if window not in context_positions:
+                context_positions[window] = (
+                    lengths[:, None] - window + positions[:, :window]
+                    if window is not None and 0 < window < capacity
+                    else positions.expand(batch, -1)
+                )
+            prefix = context_positions[window]
+            if prefix.shape[-1] < capacity:
+                indices = prefix.clamp_min(0)[:, None, :, None].expand(
+                    -1, key.size(1), -1, key.size(-1)
+                )
+                key, value = key.gather(-2, indices), value.gather(-2, indices)
+            cropped_kvs.append((key, value))
+        visible_context = {
+            window: (prefix >= 0) & (prefix < lengths[:, None])
+            for window, prefix in context_positions.items()
+        }
+        query_positions = lengths[:, None] + torch.arange(
+            num_tokens, device=state.device
+        )
+        rope = (
+            self.rotary_emb(state, query_positions) if self._has_static_rope() else None
+        )
         token, caches = anchor.long(), None
         proposals = []
         if workspace is not None:
-            workspace.begin_round(context_kvs)
+            workspace.begin_round(cropped_kvs)
         for step in range(num_tokens):
-            query = lengths[:, None] + step
-            draft_positions = (
-                lengths[:, None] + torch.arange(step + 1, device=state.device)[None]
-            )
-            key_positions = torch.cat(
-                (positions.expand(batch, -1), draft_positions), -1
-            )
-            visible = torch.cat(
-                (
-                    visible_context,
-                    torch.ones(batch, step + 1, device=state.device, dtype=torch.bool),
-                ),
-                -1,
-            )
+            query = query_positions[:, step : step + 1]
+            draft_positions = query_positions[:, : step + 1]
+            visible_draft = torch.ones_like(draft_positions, dtype=torch.bool)
             masks = {}
-            for layer in self.layers:
-                window = layer.self_attn.sliding_window
-                mask = (
-                    visible
-                    if window is None
-                    else visible & (key_positions > query - window)
-                )
-                masks[window] = mask[:, None, None]
+            for window, prefix in context_positions.items():
+                prefix_mask = visible_context[window]
+                draft_mask = visible_draft
+                if window is not None:
+                    prefix_mask = prefix_mask & (prefix > query - window)
+                    draft_mask = draft_positions > query - window
+                masks[window] = torch.cat((prefix_mask, draft_mask), -1)[:, None, None]
             output = self(
                 token,
                 query,
                 hidden_states=state,
-                context_kvs=context_kvs,
+                context_kvs=cropped_kvs,
                 attention_masks=masks,
                 past_draft_kv=caches,
                 static_kv=workspace,
                 draft_step=step,
+                position_embeddings=(
+                    None if rope is None else tuple(t[:, step : step + 1] for t in rope)
+                ),
             )
             token = self.select_greedy_token(output.hidden_states)
             if self.use_draft_vocab:
@@ -788,9 +864,12 @@ class LEagleDraftModel(nn.Module):
             proposals.append(token)
         return torch.cat(proposals, 1)
 
-    def validate_static_rollout(self):
+    def _has_static_rope(self):
         rope_type = self.rotary_emb.rope_type
-        if "dynamic" in rope_type or rope_type == "longrope":
+        return "dynamic" not in rope_type and rope_type != "longrope"
+
+    def validate_static_rollout(self):
+        if not self._has_static_rope():
             raise ValueError(
                 "LEAGLE cached/FULL execution requires RoPE "
                 "without runtime cache resizing"
@@ -963,6 +1042,8 @@ class LEagleDraftModel(nn.Module):
             self.configure_inference(
                 fused_projections=True,
                 rms_norm=implementation,
+                add_rms_norm=self.norm.add_implementation,
+                swiglu=self.layers[0].swiglu,
                 grouped_decode=self.layers[0].self_attn._grouped_decode,
             )
         return loaded & dict(self.named_parameters()).keys()

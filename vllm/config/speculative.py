@@ -625,6 +625,10 @@ class SpeculativeConfig:
     """Pack QKV/KV and gate/up projections without changing checkpoint names."""
     leagle_fused_rmsnorm: bool = True
     """Use the serving device's fused RMSNorm for LEAGLE."""
+    leagle_fused_add_rmsnorm: bool = False
+    """Use fused residual addition and RMSNorm on supported devices."""
+    leagle_fused_swiglu: bool = False
+    """Use native SwiGLU after the packed LEAGLE FFN gate/up projection."""
     leagle_use_candidate_head: bool | None = None
     """Use checkpoint candidate-head setting by default; false selects dense A/B."""
     leagle_candidate_top_k: int | None = Field(default=None, ge=1)
@@ -666,6 +670,8 @@ class SpeculativeConfig:
                     self.leagle_batch_drafts,
                     self.leagle_fused_projections,
                     self.leagle_fused_rmsnorm,
+                    self.leagle_fused_add_rmsnorm,
+                    self.leagle_fused_swiglu,
                     self.leagle_use_candidate_head,
                     self.leagle_candidate_top_k,
                     self.leagle_candidate_rerank,

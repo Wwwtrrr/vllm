@@ -140,6 +140,14 @@ class LEagleSpeculator(DraftModelSpeculator):
         self.model.configure_inference(
             fused_projections=options.fused_projections,
             rms_norm=self.create_rmsnorm_impl() if options.fused_rmsnorm else None,
+            add_rms_norm=(
+                self.create_add_rmsnorm_impl() if options.fused_add_rmsnorm else None
+            ),
+            swiglu=(
+                self.create_swiglu_impl()
+                if options.fused_swiglu and options.fused_projections
+                else None
+            ),
             grouped_decode=self.full_draft and self.device.type == "npu",
         )
         if options.optimized_executor:
@@ -216,6 +224,12 @@ class LEagleSpeculator(DraftModelSpeculator):
             return output.view_as(hidden)
 
         return rms_norm
+
+    def create_add_rmsnorm_impl(self):
+        return None
+
+    def create_swiglu_impl(self):
+        return None
 
     def configure_lm_head_quantization(self):
         if (

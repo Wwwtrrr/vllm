@@ -17,13 +17,15 @@ class LEagleExecutionOptions:
     batch_drafts: bool = True
     fused_projections: bool = True
     fused_rmsnorm: bool = True
+    fused_add_rmsnorm: bool = False
+    fused_swiglu: bool = False
 
     @classmethod
     def from_config(cls, config):
         return cls(
             **{
-                name: getattr(config, "leagle_" + name, True)
-                for name in cls.__dataclass_fields__
+                name: getattr(config, "leagle_" + name, field.default)
+                for name, field in cls.__dataclass_fields__.items()
             }
         )
 

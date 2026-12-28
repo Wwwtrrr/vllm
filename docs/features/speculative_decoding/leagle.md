@@ -279,6 +279,18 @@ computes new target K/V; the rollout graph reads cached K/V and stages a padded
 batch. Autoregressive drafting still requires K token steps and all configured
 shared loops.
 
+The optimized rollout batches RoPE for the draft positions when its frequencies
+stay fixed. For sliding-window layers it gathers only the prefix suffix needed by
+the window and masks it using absolute token positions. Full-attention layers use
+the entire visible prefix. A layer visited once per draft step appends its draft
+K/V directly to the static attention workspace.
+
+On Ascend, `leagle_fused_add_rmsnorm` and `leagle_fused_swiglu` in
+`speculative_config` opt into native residual-add/RMSNorm and SwiGLU kernels.
+Both default to `false`. SwiGLU requires `leagle_fused_projections=true` and a
+SiLU FFN. Fused arithmetic can round differently in BF16; compare candidate
+acceptance and TPOT on the same checkpoint before enabling these options.
+
 Only verified target features enter the cross-round cache. Slot reuse, suffix
 rewinds, rejected tails and partial prefills follow the same context ledger as
 the reference path. Synthetic draft KV is rebuilt each round. Cached K/V also
