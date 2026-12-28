@@ -119,6 +119,7 @@ SpeculativeMethod = Literal[
     "ngram",
     "draft_model",
     "dfly",
+    "leagle",
     "suffix",
     EagleModelTypes,
     NgramGPUTypes,
@@ -141,6 +142,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
+    "leagle_lm_head_quantization",
 )
 
 # RoPE types for which get_rope uses max_position_embeddings only to size the
@@ -745,6 +747,31 @@ class SpeculativeConfig:
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
+
+    leagle_reuse_context_kv: bool = True
+    """Reuse target-conditioned LEAGLE prefix KV across proposal rounds."""
+    leagle_static_draft_kv: bool = True
+    """Use fixed inference buffers for draft KV."""
+    leagle_batch_drafts: bool = True
+    """Batch LEAGLE proposals and FULL replay."""
+    leagle_fused_projections: bool = True
+    """Pack the LEAGLE attention and feed-forward projections."""
+    leagle_fused_rmsnorm: bool = True
+    """Use fused RMSNorm on supported devices."""
+    leagle_fused_add_rmsnorm: bool = False
+    """Use fused residual addition and RMSNorm on supported devices."""
+    leagle_fused_swiglu: bool = False
+    """Use native SwiGLU after the packed feed-forward projection."""
+    leagle_use_candidate_head: bool | None = None
+    """Override the checkpoint's candidate-head setting."""
+    leagle_candidate_top_k: int | None = Field(default=None, ge=1)
+    """Override retrieval width for a trained candidate head."""
+    leagle_candidate_rerank: bool | None = None
+    """Select exact candidate rescoring or low-rank logits."""
+    leagle_lm_head_quantization: Literal["w8a8"] | None = None
+    """Use Ascend W8A8 for the full or candidate vocabulary projection."""
+    leagle_release_quantized_source: bool = False
+    """Release unused BF16 weights after W8A8 conversion."""
 
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
@@ -1612,6 +1639,11 @@ class SpeculativeConfig:
                     f"{self.custom_method or self.method!r}."
                 )
         config_cls.apply_options(self)
+
+        if self.leagle_release_quantized_source and (
+            self.method != "leagle" or self.leagle_lm_head_quantization != "w8a8"
+        ):
+            raise ValueError("leagle_release_quantized_source requires LEAGLE W8A8")
 
         if self.prefill_context_kv_only and not config_cls.projects_context_kv:
             raise ValueError(
