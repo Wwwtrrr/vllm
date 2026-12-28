@@ -129,6 +129,7 @@ def get_attn_backend(
         )
 
     from vllm.config import get_current_vllm_config
+    from vllm.platforms import current_platform
 
     vllm_config = get_current_vllm_config()
 
@@ -204,7 +205,12 @@ def get_attn_backend(
 
     # The KV cache layout is resolved across all of the model's backends at once
     # in the engine core; a single selection cannot see its peers.
-    return _cached_get_attn_backend(
+    select_backend = (
+        _cached_get_attn_backend
+        if current_platform.is_attention_backend_selection_cacheable(vllm_config)
+        else _get_attn_backend
+    )
+    return select_backend(
         backend=backend,
         attn_selector_config=attn_selector_config,
         num_heads=num_heads,
@@ -214,8 +220,7 @@ def get_attn_backend(
     )
 
 
-@cache
-def _cached_get_attn_backend(
+def _get_attn_backend(
     backend,
     attn_selector_config: AttentionSelectorConfig,
     num_heads: int | None = None,
@@ -237,6 +242,9 @@ def _cached_get_attn_backend(
         )
     backend = resolve_obj_by_qualname(attention_cls)
     return backend
+
+
+_cached_get_attn_backend = cache(_get_attn_backend)
 
 
 def get_mamba_attn_backend(

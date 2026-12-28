@@ -385,6 +385,46 @@ def test_dflash_dspark_model_tag_skips_pcp_backend_requirement(pcp_size, tag):
     assert [config.use_pcp for config in selector_configs] == [expected]
 
 
+def test_platform_can_bypass_cached_backend_selection(monkeypatch):
+    from vllm.v1.attention import selector
+
+    class DefaultBackend:
+        pass
+
+    class OverrideBackend:
+        pass
+
+    platform = CpuPlatform()
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    config = VllmConfig()
+    monkeypatch.setattr(
+        platform,
+        "is_attention_backend_selection_cacheable",
+        lambda config: "backend_override" not in config.additional_config,
+    )
+    monkeypatch.setattr(
+        platform,
+        "get_attn_backend_cls",
+        lambda *args, **kwargs: config.additional_config.get(
+            "backend_override", "default"
+        ),
+    )
+    monkeypatch.setattr(
+        selector,
+        "resolve_obj_by_qualname",
+        {"default": DefaultBackend, "override": OverrideBackend}.__getitem__,
+    )
+
+    with set_current_vllm_config(config):
+        assert get_attn_backend(16, torch.float16, None) is DefaultBackend
+        baseline_cache = _cached_get_attn_backend.cache_info()
+        config.additional_config["backend_override"] = "override"
+        assert get_attn_backend(16, torch.float16, None) is OverrideBackend
+        del config.additional_config["backend_override"]
+        assert get_attn_backend(16, torch.float16, None) is DefaultBackend
+    assert _cached_get_attn_backend.cache_info().hits == baseline_cache.hits + 1
+
+
 @pytest.mark.parametrize("auto_value", ["auto", "AUTO", "Auto"])
 def test_auto_backend_string(auto_value: str):
     """Test that 'auto' string value triggers automatic backend selection."""
