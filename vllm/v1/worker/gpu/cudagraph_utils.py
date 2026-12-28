@@ -600,6 +600,10 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
 
+    def _prepare_fullgraph_inputs(self, desc: BatchExecutionDescriptor) -> None:
+        """Run platform-specific device input preparation before model forward."""
+        pass
+
     def capture(
         self,
         model: nn.Module,
@@ -751,6 +755,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                         # run_pw_graph).
                         model_output = self.run_pw_graph(model, model_inputs)
                     else:
+                        # Warmup runs with mode NONE but uses the FULL descriptor.
+                        if desc.cg_mode == CUDAGraphMode.FULL:
+                            self._prepare_fullgraph_inputs(desc)
                         model_output = model(**model_inputs)
 
                 if cg_mode == CUDAGraphMode.PIECEWISE:
