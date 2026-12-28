@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LEAGLE proposer for Model Runner V2 (CUDA and Ascend)."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
+
 import torch
 from transformers import Qwen3Config
 
@@ -93,6 +96,8 @@ def validate_leagle_runtime(config):
 
 
 class LEagleSpeculator(DraftModelSpeculator):
+    _in_pre_capture_warmup = False
+
     def __init__(self, vllm_config, device):
         validate_leagle_runtime(vllm_config)
         super().__init__(vllm_config, device)
@@ -238,6 +243,18 @@ class LEagleSpeculator(DraftModelSpeculator):
         if self.graph_runner is not None:
             self.graph_runner.capture()
 
+    @contextmanager
+    def pre_capture_warmup_context(self) -> Generator[None]:
+        """Run synthetic proposals eagerly until the draft graphs are captured."""
+        previous = self._in_pre_capture_warmup
+        self._in_pre_capture_warmup = self.full_draft and (
+            self.graph_runner is None or self.graph_runner.needs_capture()
+        )
+        try:
+            yield
+        finally:
+            self._in_pre_capture_warmup = previous
+
     @torch.inference_mode()
     def propose(
         self,
@@ -298,7 +315,9 @@ class LEagleSpeculator(DraftModelSpeculator):
         features = torch.cat(
             [aux_hidden_states[capture_order.index(layer)] for layer in layers], dim=-1
         )
-        full_draft = getattr(self, "full_draft", False)
+        full_draft = (
+            getattr(self, "full_draft", False) and not self._in_pre_capture_warmup
+        )
         if execution is not None:
             if full_draft and self.graph_runner is None:
                 raise RuntimeError("Optimized LEAGLE graph manager is not initialized")

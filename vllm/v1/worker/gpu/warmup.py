@@ -224,9 +224,11 @@ class _WarmupBlockIds:
 
 
 @contextmanager
-def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
-    """Verify fixed draft counts: adaptive costs are calibrated during
-    capture, after the warmups."""
+def _speculator_warmup(model_runner: GPUModelRunner) -> Generator[None]:
+    """Verify fixed draft counts and allow drafters to run before capture."""
+    warmup_draft = getattr(
+        model_runner.speculator, "pre_capture_warmup_context", nullcontext
+    )
     adaptive_verification = model_runner.adaptive_verification
     model_runner.adaptive_verification = None
     rejection_sampler = model_runner.rejection_sampler
@@ -237,7 +239,8 @@ def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
         assert rejection_sampler is not None
         rejection_sampler.enable_adaptive_verification = False
     try:
-        yield
+        with warmup_draft():
+            yield
     finally:
         model_runner.adaptive_verification = adaptive_verification
         if adaptive_sampling:
@@ -467,12 +470,10 @@ def run_mixed_prefill_decode_warmup(
     cleanup_output.finished_req_ids = {*decode_req_ids, *prefill_req_ids}
 
     context = mixed_step_context or nullcontext()
-    fixed_drafts = (
-        _fixed_draft_counts(model_runner) if num_spec_steps else nullcontext()
-    )
+    draft_warmup = _speculator_warmup(model_runner) if num_spec_steps else nullcontext()
     model_runner.kv_connector.set_disabled(True)
     try:
-        with fixed_drafts:
+        with draft_warmup:
             if with_decode:
                 _run_step(
                     worker_execute_model, worker_sample_tokens, decode_prefill_output
@@ -668,7 +669,7 @@ def warmup_kernels(
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
-    with _fixed_draft_counts(model_runner):
+    with _speculator_warmup(model_runner):
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         # All PP ranks must run the same forwards to match sends and receives.
         if model_runner.speculative_config is not None:

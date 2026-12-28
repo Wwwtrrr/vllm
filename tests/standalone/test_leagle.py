@@ -917,6 +917,70 @@ def test_graph_manager_can_be_recreated_after_memory_profiling(runtime):
     assert proposer.graph_runner.proposal_replays == 0
 
 
+@pytest.mark.parametrize("optimized", [False, True])
+def test_full_draft_warmup_precedes_capture(runtime, optimized):
+    proposer = runtime.LEagleSpeculator.__new__(runtime.LEagleSpeculator)
+    proposer.full_draft = True
+    proposer.model = make_model(architecture(layers=1, loops=1))
+    proposer.num_speculative_steps = 3
+    proposer.draft_tokens = torch.empty((1, 3), dtype=torch.long)
+    proposer.context = context_module.LEagleContext(
+        1, 8, 16, dtype=torch.float32, device="cpu"
+    )
+    proposer.create_graph_backend = TreeCPUReplayBackend
+    if optimized:
+        proposer.execution = execution_module.LEagleExecution(
+            proposer.model,
+            proposer.context,
+            4,
+            3,
+            execution_module.LEagleExecutionOptions(),
+            dtype=torch.float32,
+            device="cpu",
+        )
+    else:
+        proposer.graph_inputs = graph_module.LEagleGraphInputs.allocate(
+            proposer.model, 8, 4, dtype=torch.float32, device="cpu"
+        )
+    proposer.init_cudagraph_manager(SimpleNamespace(has_full_cudagraphs=lambda: True))
+    graph = proposer.graph_runner
+    aux = [torch.randn(2, 16), torch.randn(2, 16)]
+    anchor = torch.tensor([[3]])
+
+    def propose(request_id):
+        batch = SimpleNamespace(
+            num_reqs=1,
+            req_ids=[request_id],
+            idx_mapping_np=np.array([0]),
+            positions=torch.arange(2),
+            query_start_loc_np=np.array([0, 2]),
+        )
+        return proposer.propose(
+            batch,
+            None,
+            None,
+            None,
+            aux,
+            torch.ones(1, dtype=torch.long),
+            torch.zeros(1, dtype=torch.long),
+            anchor,
+            None,
+            None,
+            None,
+        ).clone()
+
+    with proposer.pre_capture_warmup_context():
+        warmup_tokens = propose("warmup")
+    assert graph.needs_capture()
+    assert graph.projection_replays == graph.proposal_replays == 0
+    with pytest.raises(RuntimeError, match="graphs were not captured"):
+        propose("serving")
+    proposer.capture()
+    torch.testing.assert_close(propose("serving"), warmup_tokens)
+    assert proposer.graph_runner is graph
+    assert graph.projection_replays == graph.proposal_replays == 1
+
+
 def test_full_draft_workspace_is_profiled_without_target_kv(runtime):
     proposer = runtime.LEagleSpeculator.__new__(runtime.LEagleSpeculator)
     proposer.full_draft = True
