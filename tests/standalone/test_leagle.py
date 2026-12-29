@@ -581,6 +581,83 @@ def test_packed_projections_preserve_logits_and_checkpoint_names(dtype, native_h
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("use_hook", [True, False])
+@pytest.mark.parametrize("steps", [1, 7, 15])
+def test_cached_full_attention_mask_and_rotation_hook(steps, use_hook):
+    model = make_model(architecture(1, 1)).to(torch.bfloat16)
+    model.configure_inference(fused_projections=True, grouped_decode=True)
+    state = torch.randn(3, 9, 16, dtype=torch.bfloat16)
+    anchor = torch.tensor([[4], [6], [8]])
+    lengths = torch.tensor([9, 4, 1])
+    kv = model.prepare_context_kv(state, torch.arange(9)[None].expand(3, -1))
+    reference = model.propose_static(state, lengths, anchor, steps)
+    attn = model.layers[0].self_attn
+    masks, strides = [], []
+
+    def rotate(q, k, cos, sin):
+        strides.append((cos.stride(0), sin.stride(0)))
+        if not use_hook:
+            return None
+        return model_module._rope(q, cos, sin), model_module._rope(k, cos, sin)
+
+    def collect(_module, args):
+        masks.append(args[4])
+
+    attn.qk_rope_impl = rotate
+    handle = attn.register_forward_pre_hook(collect)
+    try:
+        actual = model.propose_cached(
+            state[torch.arange(3), lengths - 1, None], kv, lengths, anchor, steps
+        )
+    finally:
+        handle.remove()
+    assert torch.equal(actual, reference)
+    assert len(strides) == steps
+    assert len({t.untyped_storage().data_ptr() for t in masks}) == 1
+    for i, mask in enumerate(masks):
+        assert mask.shape == (3, 1, 1, 9 + i + 1)
+        assert torch.equal(mask[:, 0, 0, :9], torch.arange(9) < lengths[:, None])
+        assert mask[..., 9:].all()
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "mode,visits", [("full", [2, 1, 2, 1]), ("attn", [2, 2, 1, 1]), ("ffn", [2, 1])]
+)
+def test_static_workspace_follows_layer_and_loop_order(mode, visits):
+    config = architecture(2, 2)
+    config["loop_mode"] = mode
+    model = make_model(config)
+    # Use real attention modules with distinct local KV counts.
+    other = copy.deepcopy(config)
+    other["transformer_layer_config"]["num_key_value_heads"] = 1
+    model.layers[1].self_attn = make_model(other).layers[1].self_attn
+    model.configure_inference(fused_projections=True, grouped_decode=True)
+    contexts = torch.randn(3, 13, 16)
+    lengths = torch.tensor([5, 13, 9])
+    anchors = torch.tensor([[1], [2], [3]])
+    workspace = model.allocate_static_kv(
+        4, 17, 7, dtype=contexts.dtype, device=contexts.device
+    ).view(3, 13, 7)
+    assert [k.size(1) for k, _ in workspace.draft] == visits
+    assert [k.size(1) for k, _ in workspace.attention] == [2, 1]
+    assert len({t.data_ptr() for pair in workspace.draft for t in pair}) == 2 * len(
+        visits
+    )
+    projected = model.prepare_context_kv(contexts, torch.arange(13)[None].expand(3, -1))
+    expected = model.propose_static(contexts, lengths, anchors, 7)
+    actual = model.propose_cached(
+        contexts[torch.arange(3), lengths - 1, None],
+        projected,
+        lengths,
+        anchors,
+        7,
+        workspace,
+    )
+    assert torch.equal(actual, expected)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("static", [False, True])
 @pytest.mark.parametrize("loops", [1, 2])
 def test_cached_rollout_batches_rope_and_trims_only_sliding_layers(static, loops):
@@ -618,7 +695,13 @@ def test_cached_rollout_batches_rope_and_trims_only_sliding_layers(static, loops
 
 
 @pytest.mark.parametrize(
-    "full,grouped_decode", [(False, False), (True, False), (True, True)]
+    "full,grouped_decode,fast_dispatch",
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, True, True),
+    ],
 )
 @pytest.mark.parametrize(
     "reuse,static,batch",
@@ -639,7 +722,7 @@ def test_cached_rollout_batches_rope_and_trims_only_sliding_layers(static, loops
     ],
 )
 def test_optimized_serving_matches_reference_across_requests_and_rounds(
-    runtime, full, grouped_decode, reuse, static, batch, dtype, candidate
+    runtime, full, grouped_decode, fast_dispatch, reuse, static, batch, dtype, candidate
 ):
     config = architecture(2, 2, window=4)
     if candidate is True:
@@ -656,6 +739,7 @@ def test_optimized_serving_matches_reference_across_requests_and_rounds(
     execution = execution_module.LEagleExecution(
         model, context, 16, 3, options, dtype=dtype, device="cpu"
     )
+    execution.fast_dispatch = fast_dispatch
     proposer = runtime.LEagleSpeculator.__new__(runtime.LEagleSpeculator)
     proposer.model, proposer.context, proposer.execution = model, context, execution
     proposer.full_draft = full
@@ -1139,9 +1223,212 @@ def test_invalid_candidate_geometry_rejected(key, value):
         make_model(config)
 
 
-@pytest.mark.parametrize("full", [False, True])
+def test_verdict_event_waits_after_projection_before_verdict_use(runtime):
+    events = []
+
+    class Ticket:
+        def synchronize(self):
+            events.append("wait")
+
+    class Pending:
+        def __init__(self, value):
+            self.value = value
+
+        def tolist(self):
+            assert events[-1] == "wait"
+            return self.value
+
+    def begin(*_):
+        events.append("copies")
+        return Ticket(), [Pending([2]), Pending([1]), Pending([5, 6, 7, 8])]
+
+    def project(*_):
+        events.append("project")
+
+    def update(updates, _runner):
+        assert updates == [(3, "a", 5, 0, 2)]
+        events.append("update")
+
+    def propose(active, _last, result, count, _runner):
+        assert active == [(0, 3)] and count == 3
+        events.append("draft")
+        return result
+
+    proposer = runtime.LEagleSpeculator.__new__(runtime.LEagleSpeculator)
+    proposer.full_draft = True
+    proposer.graph_runner = object()
+    proposer.draft_tokens = torch.empty(1, 3, dtype=torch.long)
+    proposer.num_speculative_steps = 3
+    proposer.model = SimpleNamespace(target_layer_ids=[1])
+    proposer.execution = SimpleNamespace(
+        fast_dispatch=True,
+        begin_verdicts=begin,
+        project=project,
+        update_batch=update,
+        propose=propose,
+    )
+    batch = SimpleNamespace(
+        req_ids=["a"],
+        num_reqs=1,
+        positions=torch.arange(5, 9),
+        query_start_loc_np=np.array([0, 4]),
+        idx_mapping_np=np.array([3]),
+    )
+    proposer.propose(
+        batch,
+        {},
+        {},
+        None,
+        [torch.empty(4, 16)],
+        torch.tensor([1]),
+        torch.tensor([2]),
+        None,
+        None,
+        None,
+        None,
+    )
+    assert events == ["copies", "project", "wait", "update", "draft"]
+
+
+def test_verdict_handoff_skips_mixed_devices_and_different_active_device():
+    state = execution_module.LEagleExecution.__new__(execution_module.LEagleExecution)
+    state.fast_dispatch = True
+    state.features = torch.empty(2, device="meta")
+    local = torch.empty(3, device="meta", dtype=torch.long)
+    host = torch.empty(3, dtype=torch.long)
+    assert state.begin_verdicts(host, local, local) is None
+    assert state.begin_verdicts(local.float(), local, local) is None
+    assert state.begin_verdicts(local[:, None], local, local) is None
+    other = SimpleNamespace(current_device=lambda: 1)
+    with patch.object(torch, "get_device_module", return_value=other):
+        assert state.begin_verdicts(local, local, local) is None
+
+
+@pytest.mark.parametrize("local_heads", [(1,), (2, 3, 2), (1, 4)])
 @torch.inference_mode()
-def test_sixteen_request_cache_update_is_one_replay_and_validation_is_atomic(full):
+def test_physical_updates_use_each_layers_local_geometry(local_heads):
+    # Some ranks own a single replicated KV head. Other layers can have
+    # different head widths despite sharing the same number of local heads.
+    model = SimpleNamespace(
+        fc=SimpleNamespace(in_features=9),
+        layers=[
+            SimpleNamespace(self_attn=SimpleNamespace(num_kv_heads=h, head_dim=7 + i))
+            for i, h in enumerate(local_heads)
+        ],
+        validate_static_rollout=lambda: None,
+    )
+    opts = dict(dtype=torch.bfloat16, device="cpu")
+    state = execution_module.LEagleExecution(
+        model,
+        context_module.LEagleContext(5, 7, 13, **opts),
+        17,
+        15,
+        execution_module.LEagleExecutionOptions(static_draft_kv=False),
+        **opts,
+    )
+    state.projected.normal_()
+    for pair in state.new_kv:
+        for value in pair:
+            value.normal_()
+    state.fast_dispatch = True
+    original = copy.deepcopy(state)
+
+    def scatter(target, rows, values):
+        target.index_copy_(0, rows.flatten(), values)
+
+    assert state.prepare_flat_kv_update(scatter) == (max(local_heads) > 1)
+    # Include a non-monotone source, a short tail and a re-used slot.
+    for updates in (
+        [(4, "a", 0, 14, 17), (0, "b", 0, 0, 4), (2, "c", 0, 7, 9)],
+        [(0, "d", 0, 5, 7), (2, "c", 1, 9, 15)],
+    ):
+        original.update_batch(updates)
+        state.update_batch(iter(updates))
+        for old, new in zip(original.prefix_storage, state.prefix_storage):
+            for a, b in zip(old, new):
+                assert torch.equal(a, b)
+        assert torch.equal(original.context_storage, state.context_storage)
+    if max(local_heads) > 1:
+        # A new graph may have a different projection buffer or layout.
+        src = state.new_kv[0][0]
+        wrong = torch.empty_like(src, dtype=torch.float32)
+        for invalid in (wrong, src[..., 1:], src[:, :, :-1], src[0]):
+            state.new_kv = ((invalid, state.new_kv[0][1]), *state.new_kv[1:])
+            assert not state.prepare_flat_kv_update(scatter)
+            assert state.flat_kv_update is None
+
+
+@pytest.mark.parametrize(
+    "steps,hidden,heads,rank,vocab",
+    [(1, 16, 1, 4, 31), (7, 32, 2, 8, 64), (15, 48, 3, 12, 71)],
+)
+@torch.inference_mode()
+def test_batched_cached_draft_matches_original_across_shapes(
+    steps, hidden, heads, rank, vocab
+):
+    config = architecture(2, 1)
+    config["transformer_layer_config"].update(
+        vocab_size=vocab,
+        hidden_size=hidden,
+        intermediate_size=2 * hidden,
+        num_attention_heads=hidden // 4,
+        num_key_value_heads=heads,
+    )
+    config.update(
+        draft_vocab_size=vocab,
+        candidate_head=True,
+        candidate_head_rank=rank,
+        candidate_head_top_k=3,
+        candidate_rerank=False,
+    )
+    model = make_model(config).to(torch.bfloat16)
+    model.configure_inference(fused_projections=True, grouped_decode=True)
+    opts = dict(dtype=torch.bfloat16, device="cpu")
+    state = execution_module.LEagleExecution(
+        model,
+        context_module.LEagleContext(5, 17, hidden, **opts),
+        25,
+        steps,
+        execution_module.LEagleExecutionOptions(),
+        **opts,
+    )
+    features = torch.randn(16, model.fc.in_features, **opts)
+    positions = torch.tensor([*range(8), *range(7), 0])
+    anchors = torch.arange(1, 6).view(5, 1)
+    updates = [(4, "a", 0, 0, 8), (0, "b", 0, 8, 15), (2, "c", 0, 15, 16)]
+    outputs = []
+    for fast in (False, True):
+        state.fast_dispatch = fast
+        if fast:
+
+            def scatter(target, rows, values):
+                target.index_copy_(0, rows.flatten(), values)
+
+            assert state.prepare_flat_kv_update(scatter) == (heads > 1)
+        manager = execution_module.LEagleOptimizedGraphRunner(
+            state, TreeCPUReplayBackend()
+        )
+        manager.capture()
+        for pair in state.prefix_kv:
+            for t in pair:
+                t.zero_()
+        state.context.values.zero_()
+        state.project(features, positions, manager)
+        state.update_batch(updates, manager)
+        result = torch.full((4, steps), -1, dtype=torch.long)
+        state.propose([(0, 4), (1, 0), (3, 2)], anchors, result, steps, manager)
+        assert torch.all(result[2] == -1) and torch.all(result[[0, 1, 3]] >= 0)
+        outputs.append(result)
+    assert torch.equal(*outputs)
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("fast_dispatch", [False, True])
+@pytest.mark.parametrize("flat", [False, True])
+@torch.inference_mode()
+def test_sixteen_request_cache_update_is_one_replay_and_validation_is_atomic(
+    full, fast_dispatch, flat
+):
     model = make_model(architecture(1, 1))
     context = context_module.LEagleContext(16, 8, 16, dtype=torch.float32, device="cpu")
     execution = execution_module.LEagleExecution(
@@ -1153,6 +1440,16 @@ def test_sixteen_request_cache_update_is_one_replay_and_validation_is_atomic(ful
         dtype=torch.float32,
         device="cpu",
     )
+    execution.fast_dispatch = fast_dispatch
+    if flat:
+        writes = []
+
+        def scatter(target, indices, rows):
+            assert target.is_contiguous()
+            writes.append(indices.numel())
+            target.index_copy_(0, indices.flatten(), rows)
+
+        assert execution.prepare_flat_kv_update(scatter)
     context.values.fill_(13)
     for pair in execution.prefix_kv:
         for tensor in pair:
@@ -1167,8 +1464,14 @@ def test_sixteen_request_cache_update_is_one_replay_and_validation_is_atomic(ful
     # 8-token capacity. Padding must use multiple distinct private sink rows.
     features = torch.randn(64, 32)
     execution.project(features, torch.arange(64) % 3, manager)
+    if flat:
+        writes.clear()
     updates = [(slot, str(slot), 0, slot * 3, slot * 3 + 3) for slot in range(16)]
     execution.update_batch(updates, manager)
+    if flat:
+        # Eager uses 48 live positions. FULL replays the entire 64-row bucket.
+        assert writes == ([] if full else [96, 96])
+        writes.clear()
     if full:
         assert manager.update_replays == 1
         staged = execution.update_metadata[:64]
@@ -1212,13 +1515,25 @@ def test_sixteen_request_cache_update_is_one_replay_and_validation_is_atomic(ful
         for slot in reversed(range(16))
     ]
     execution.update_batch(updates, manager)
+    if flat:
+        assert writes == [32, 32]  # 16 slots, 2 local KV heads, K and V.
     for slot, request_id, start, begin, end in updates:
         torch.testing.assert_close(
             context.values[slot, start : start + 1], execution.projected[begin:end]
         )
+        for cached, new in zip(execution.prefix_kv, execution.new_kv):
+            for storage, values in zip(cached, new):
+                torch.testing.assert_close(storage[slot, :, start], values[0, :, begin])
     assert context.lengths[2] == 1 and context.request_ids[2] == "replacement"
     if full:
         assert manager.update_replays == 2
+    if flat:
+        assert not execution.prepare_flat_kv_update(None)
+        execution.prefix_storage = tuple(
+            tuple(t.contiguous() for t in pair) for pair in execution.prefix_storage
+        )
+        assert not execution.prepare_flat_kv_update(scatter)
+        assert execution.flat_kv_update is None
 
 
 @torch.inference_mode()
@@ -1463,6 +1778,74 @@ def test_tp_checkpoint_shards_and_rollouts_match_dense(tp, head, kv_heads):
         for proposals, logits in hub.run(rollout):
             torch.testing.assert_close(proposals, expected)
             torch.testing.assert_close(logits, expected_logits, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("tp,kv_heads", [(2, 4), (4, 1)])
+@torch.inference_mode()
+def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads):
+    config = architecture(1, 1)
+    config["transformer_layer_config"].update(num_key_value_heads=kv_heads)
+    config.update(
+        candidate_head=True,
+        candidate_head_rank=8,
+        candidate_head_top_k=3,
+        candidate_rerank=False,
+    )
+    dense = make_model(config)
+    hub = ThreadTPCollectives(tp)
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(leagle_config=config)
+            )
+        ),
+    )
+    models = []
+    for rank in range(tp):
+        model = model_module.LEagleDraftModel(
+            vllm_config=cfg, tp_group=hub.group(rank)
+        ).eval()
+        model.load_weights(dense.state_dict().items())
+        model.configure_inference(fused_projections=True, grouped_decode=True)
+        models.append(model)
+
+    features = torch.randn(8, dense.fc.in_features)
+    positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2])
+    anchors = torch.tensor([[5], [3]])
+    expected = torch.cat(
+        [
+            dense.propose_context(
+                dense.project_context(features[part])[None], anchors[slot : slot + 1], 7
+            )
+            for part, slot in ((slice(0, 5), 1), (slice(5, 8), 0))
+        ]
+    )
+
+    @torch.inference_mode()
+    def run(rank):
+        opts = dict(device="cpu", dtype=torch.float32)
+        state = execution_module.LEagleExecution(
+            models[rank],
+            context_module.LEagleContext(2, 9, 16, **opts),
+            16,
+            7,
+            execution_module.LEagleExecutionOptions(),
+            **opts,
+        )
+        state.fast_dispatch = True
+
+        def scatter(target, rows, values):
+            target.index_copy_(0, rows.flatten(), values)
+
+        assert state.prepare_flat_kv_update(scatter) == (kv_heads > tp)
+        state.project(features, positions)
+        state.update_batch([(1, "a", 0, 0, 5), (0, "b", 0, 5, 8)])
+        result = torch.full((2, 7), -1, dtype=torch.long)
+        return state.propose([(0, 1), (1, 0)], anchors, result, 7)
+
+    for tokens in hub.run(run):
+        assert torch.equal(tokens, expected)
 
 
 def _gloo_tp_worker(rank, rendezvous):

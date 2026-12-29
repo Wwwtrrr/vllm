@@ -192,24 +192,22 @@ class LEagleStaticKV:
 
     @classmethod
     def allocate(cls, model, batch, capacity, tokens, *, device, dtype):
-        attn = model.layers[0].self_attn
-        shape = (batch, attn.num_kv_heads)
+        def pair(layer, length):
+            attn = layer.self_attn
+            shape = (batch, attn.num_kv_heads, length, attn.head_dim)
+            return tuple(
+                torch.zeros(shape, device=device, dtype=dtype) for _ in range(2)
+            )
+
+        # Draft history follows logical visits in forward() order. The
+        # combined prefix workspace is shared by visits to a physical layer.
         draft = tuple(
-            tuple(
-                torch.zeros(*shape, tokens, attn.head_dim, device=device, dtype=dtype)
-                for _ in range(2)
-            )
-            for _ in range(model.attention_depth)
+            pair(layer, tokens)
+            for _ in range(model._stack_loops)
+            for layer in model.layers
+            for _ in range(model._attention_loops)
         )
-        attention = tuple(
-            tuple(
-                torch.zeros(
-                    *shape, capacity + tokens, attn.head_dim, device=device, dtype=dtype
-                )
-                for _ in range(2)
-            )
-            for _ in model.layers
-        )
+        attention = tuple(pair(layer, capacity + tokens) for layer in model.layers)
         return cls(draft, attention)
 
     def view(self, batch, capacity, tokens):
@@ -244,6 +242,7 @@ class LEagleAttention(nn.Module):
         self.num_heads = heads // tp.size
         self.num_kv_heads = max(1, kv_heads // tp.size)
         self._grouped_decode = False
+        self.qk_rope_impl = None
         width = config.hidden_size
         bias = config.attention_bias
         replicas = max(1, tp.size // kv_heads)
@@ -308,8 +307,14 @@ class LEagleAttention(nn.Module):
             )
         query = self.q_norm(query.view(shape)).transpose(1, 2)
         key = self.k_norm(key.view(shape)).transpose(1, 2)
-        query = _rope(query, *position_embeddings)
-        key = _rope(key, *position_embeddings)
+        rotated = None
+        if self.qk_rope_impl is not None and not torch.is_grad_enabled():
+            rotated = self.qk_rope_impl(query, key, *position_embeddings)
+        if rotated is None:
+            query = _rope(query, *position_embeddings)
+            key = _rope(key, *position_embeddings)
+        else:
+            query, key = rotated
         value = value.view(shape).transpose(1, 2)
         if static_kv is not None:
             if torch.is_grad_enabled():
@@ -830,17 +835,35 @@ class LEagleDraftModel(nn.Module):
         )
         token, caches = anchor.long(), None
         proposals = []
+        # A full-attention head sees the same prefix at every draft step.
+        # Slice off future draft tokens. Sliding windows still move per step.
+        full_mask = None
+        if None in visible_context and all(
+            layer.self_attn._grouped_decode
+            for layer in self.layers
+            if layer.self_attn.sliding_window is None
+        ):
+            full_mask = torch.cat(
+                (
+                    visible_context[None],
+                    torch.ones_like(query_positions, dtype=torch.bool),
+                ),
+                dim=-1,
+            )[:, None, None, :]
         if workspace is not None:
             workspace.begin_round(cropped_kvs)
         for step in range(num_tokens):
             query = query_positions[:, step : step + 1]
             draft_positions = query_positions[:, : step + 1]
-            visible_draft = torch.ones_like(draft_positions, dtype=torch.bool)
-            masks = {}
+            masks: dict[int | None, torch.Tensor] = {}
             for window, prefix in context_positions.items():
+                if window is None and full_mask is not None:
+                    masks[window] = full_mask[..., : capacity + step + 1]
+                    continue
                 prefix_mask = visible_context[window]
-                draft_mask = visible_draft
-                if window is not None:
+                if window is None:
+                    draft_mask = torch.ones_like(draft_positions, dtype=torch.bool)
+                else:
                     prefix_mask = prefix_mask & (prefix > query - window)
                     draft_mask = draft_positions > query - window
                 masks[window] = torch.cat((prefix_mask, draft_mask), -1)[:, None, None]

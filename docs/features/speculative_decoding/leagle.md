@@ -58,7 +58,7 @@ Prefix caching, remote KV transfer, target LoRA, watermarking, quantized drafts,
 parallel drafting and adaptive verification are rejected. Paged draft attention
 is not implemented.
 
-### Tensor parallelism
+## Tensor parallelism
 
 Set `tensor_parallel_size=2` on the LLM (or `--tensor-parallel-size 2`). Draft TP
 defaults to the target TP; an explicit `draft_tensor_parallel_size` must equal
@@ -79,7 +79,6 @@ parameters at load time, without an offline checkpoint conversion.
   original dense weight matrix.
 - W8A8 quantizes the local full-head or trained candidate up-projection;
   optional source release retains the same semantics.
-
 
 Attention head and MLP dimensions must be compatible with TP. Mixed target/draft
 TP, sequence parallel features, PP/DCP/PCP and distributed checkpoint export are
@@ -144,6 +143,14 @@ K-token rollout is one FULL replay. Measure acceptance and output parity
 before using its latency as a serving benchmark.
 
 ## Inference optimizations
+
+In grouped single-token decoding, full-attention layers reuse one visibility
+mask for the rollout. Each step slices the visible draft prefix. Sliding
+windows still use step-specific masks. An optional platform hook can rotate
+normalized query and key tensors in one call during inference. Returning
+`None` from the hook preserves the ordinary PyTorch rotation, as do missing
+hooks and training with gradients. The hook does not change model weights
+or the checkpoint format.
 
 ### Ascend INT8 full-vocabulary head
 
