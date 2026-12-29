@@ -38,6 +38,8 @@ class LEagleExecution:
     def __init__(self, model, context, max_tokens, tokens, options, *, dtype, device):
         self.model, self.context, self.options = model, context, options
         self.tokens = tokens
+        self.fast_dispatch = False
+        self.flat_kv_update = None
         requests, self.capacity, width = context.values.shape
         self.batch_capacity = requests if options.batch_drafts else 1
         self.features = torch.zeros(
@@ -135,11 +137,74 @@ class LEagleExecution:
             self.projection_forward(count)
         return self.projected[:count]
 
+    def prepare_flat_kv_update(self, scatter):
+        """Resolve contiguous, head-major cache views once before capture."""
+        self.flat_kv_update = None
+        if (
+            not callable(scatter)
+            or not self.prefix_storage
+            or len(self.prefix_storage) != len(self.new_kv)
+        ):
+            return False
+        groups: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        tokens = self.projected.size(0)
+        capacity = self.capacity
+        for caches, values in zip(self.prefix_storage, self.new_kv, strict=True):
+            if len(caches) != 2 or len(values) != 2:
+                return False
+            for cache, value in zip(caches, values, strict=True):
+                if any(
+                    t.ndim != 4
+                    or t.layout != torch.strided
+                    or t.device != self.projected.device
+                    or t.dtype != self.projected.dtype
+                    or t.storage_offset() != 0
+                    for t in (cache, value)
+                ):
+                    return False
+                physical = cache.transpose(1, 2)
+                if not physical.is_contiguous() or not value.is_contiguous():
+                    return False
+                rows, heads, size, width = physical.shape
+                # Include all padding slots, even when a bucket crosses
+                # multiple context lengths. Use the rank-local head count.
+                if rows != self.context_storage.size(0) or size != capacity:
+                    return False
+                if min(heads, width) < 1 or value.shape != (1, heads, tokens, width):
+                    return False
+                groups.setdefault(heads, []).append(
+                    (physical.view(-1, width), value.view(-1, width))
+                )
+        # A single local head already has contiguous position-major views.
+        if all(heads == 1 for heads in groups):
+            return False
+        mappings = []
+        for heads, pairs in groups.items():
+            head = torch.arange(heads, dtype=torch.long, device=self.features.device)
+            mappings.append((heads, head * self.capacity, head * tokens, pairs))
+
+        def write(slots, positions, source):
+            for heads, dst_offset, src_offset, pairs in mappings:
+                # Each (slot, head) has its own consecutive block of positions.
+                base = slots * (heads * capacity) + positions
+                dst = (base[:, None] + dst_offset).view(-1, 1)
+                src = (source[:, None] + src_offset).flatten()
+                for target, values in pairs:
+                    scatter(target, dst, values.index_select(0, src))
+
+        self.flat_kv_update = write
+        return True
+
     def update_forward(self, size):
         slots, positions, source = self.update_metadata[:size].unbind(-1)
         self.context_storage.index_put_(
             (slots, positions), self.projected.index_select(0, source)
         )
+        # Select once at capture time. At the full projection size there
+        # are no source rows to skip and per-head indexing can cost more.
+        if self.flat_kv_update is not None and size < self.projected.size(0):
+            self.flat_kv_update(slots, positions, source)
+            return self.update_metadata
         for target, values in zip(self.prefix_storage, self.new_kv):
             for storage, value in zip(target, values):
                 storage.index_put_(
@@ -160,14 +225,67 @@ class LEagleExecution:
 
             async_tensor_h2d(metadata[:size], out=self.update_metadata[:size])
 
+    def begin_verdicts(self, rejected, sampled, positions):
+        """Order the three D2H reads before projection on the current stream."""
+        device = self.features.device
+        if not self.fast_dispatch or device.type == "cpu":
+            return None
+        sources = (rejected, sampled, positions)
+        if any(
+            x.device != device
+            or x.ndim != 1
+            or x.dtype not in (torch.int32, torch.int64)
+            for x in sources
+        ):
+            return None
+        backend = torch.get_device_module(device)
+        if backend.current_device() != device.index:
+            return None
+        # Each copy has a distinct lifetime. A later call cannot overwrite
+        # a host buffer that an earlier transfer is still using.
+        dest = tuple(
+            torch.empty(x.shape, dtype=x.dtype, device="cpu", pin_memory=True)
+            for x in sources
+        )
+        ready = backend.Event()
+        for cpu, src in zip(dest, sources):
+            cpu.copy_(src, non_blocking=True)
+        ready.record()
+        return ready, dest
+
+    def _pack_updates(self, updates, total, size):
+        # Only the live bucket is transferred. Padded destinations must keep
+        # their original, distinct positions in the private sink.
+        host = torch.empty(
+            (size, 3),
+            dtype=torch.long,
+            device="cpu",
+            pin_memory=self.features.device.type != "cpu",
+        )
+        dst, template = host.numpy(), self.update_padding.numpy()
+        dst[total:] = template[total:size]
+        offset = 0
+        for slot, _, start, begin, end in updates:
+            length = end - begin
+            count = template[:length, 2]
+            group = dst[offset : offset + length]
+            group[:, 0] = slot
+            group[:, 1] = start + count
+            group[:, 2] = begin + count
+            offset += length
+        return host
+
     @torch.inference_mode()
     def update_batch(self, updates, graphs=None):
         """Validate request suffixes, then scatter all valid tokens in one replay."""
+        # Fast packing revisits the validated records. Consume iterators once.
+        if self.fast_dispatch and not isinstance(updates, (tuple, list)):
+            updates = list(updates)
         if not updates:
             return
         if graphs is not None:
             graphs._ready()
-        metadata = self.update_padding.clone()
+        metadata = None if self.fast_dispatch else self.update_padding.clone()
         ids, lengths = self.context.request_ids.copy(), self.context.lengths.copy()
         seen, total = set(), 0
         try:
@@ -185,18 +303,21 @@ class LEagleExecution:
                         "LEAGLE cache batch exceeds projected token buffer"
                     )
                 self.context.advance(slot, request_id, start, length)
-                offsets = torch.arange(length, dtype=torch.long, device="cpu")
-                metadata[total : total + length, 0] = slot
-                metadata[total : total + length, 1] = start + offsets
-                metadata[total : total + length, 2] = begin + offsets
+                if metadata is not None:
+                    offsets = torch.arange(length, dtype=torch.long, device="cpu")
+                    metadata[total : total + length, 0] = slot
+                    metadata[total : total + length, 1] = start + offsets
+                    metadata[total : total + length, 2] = begin + offsets
                 total += length
+            size = LEagleOptimizedGraphRunner.bucket(self.update_buckets, total)
+            if metadata is None:
+                metadata = self._pack_updates(updates, total, size)
+            self.stage_updates(metadata, size)
         except Exception:
             # Do not leave earlier requests advanced if a later suffix is invalid.
             self.context.request_ids[:] = ids
             self.context.lengths[:] = lengths
             raise
-        size = LEagleOptimizedGraphRunner.bucket(self.update_buckets, total)
-        self.stage_updates(metadata, size)
         if graphs is not None:
             graphs.update(total)
         else:
@@ -234,6 +355,23 @@ class LEagleExecution:
     @torch.inference_mode()
     def stage(self, slots, batch):
         device = self.slots.device
+        if self.fast_dispatch:
+            # Use a contiguous destination even when batch < batch_capacity.
+            # Pin fresh sources so that no replay waits for a blocking H2D.
+            meta = torch.empty(
+                self.batch_metadata.shape,
+                dtype=torch.long,
+                device="cpu",
+                pin_memory=device.type != "cpu",
+            )
+            array = meta.numpy()
+            n = len(slots)
+            array[0, :n] = slots
+            array[1, :n] = [self.context.lengths[slot] for slot in slots]
+            array[0, n:] = 0
+            array[1, n:] = 1
+            self.batch_metadata.copy_(meta, non_blocking=True)
+            return
         padded_slots = slots + [0] * (batch - len(slots))
         lengths = [self.context.lengths[slot] for slot in slots] + [1] * (
             batch - len(slots)
@@ -263,6 +401,14 @@ class LEagleExecution:
                 if graphs is not None
                 else self.rollout_forward(batch, capacity)
             )
+            first = group[0][0]
+            if self.fast_dispatch and all(
+                row == first + i for i, (row, _) in enumerate(group)
+            ):
+                result[first : first + len(group), :count].copy_(
+                    tokens[: len(group), :count]
+                )
+                continue
             for index, (row, _) in enumerate(group):
                 result[row, :count].copy_(tokens[index, :count])
         return result
