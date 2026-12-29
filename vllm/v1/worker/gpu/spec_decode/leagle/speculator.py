@@ -299,10 +299,15 @@ class LEagleSpeculator(DraftModelSpeculator):
         capture_order = sorted(layers)
         if len(aux_hidden_states) != len(layers):
             raise ValueError("LEAGLE target feature count does not match checkpoint")
+        full_draft = getattr(self, "full_draft", False)
+        pending = None
+        if full_draft and execution is not None and execution.fast_dispatch:
+            pending = execution.begin_verdicts(
+                num_rejected, num_sampled, input_batch.positions
+            )
         features = torch.cat(
             [aux_hidden_states[capture_order.index(layer)] for layer in layers], dim=-1
         )
-        full_draft = getattr(self, "full_draft", False)
         if execution is not None:
             if full_draft and self.graph_runner is None:
                 raise RuntimeError("Optimized LEAGLE graph manager is not initialized")
@@ -317,10 +322,16 @@ class LEagleSpeculator(DraftModelSpeculator):
             projected = self.graph_runner.project_context(features)
         else:
             projected = self.model.project_context(features)
-        # Schedule/stage outside graphs: synchronize verdicts/positions once.
-        rejected = num_rejected.cpu().tolist()
-        sampled = num_sampled.cpu().tolist()
-        positions = input_batch.positions.cpu().tolist()
+        if pending is None:
+            rejected = num_rejected.cpu().tolist()
+            sampled = num_sampled.cpu().tolist()
+            positions = input_batch.positions.cpu().tolist()
+        else:
+            # Wait for the copies, leaving the projection free to overlap
+            # validation and construction of the next graph's inputs.
+            ready, cpu_inputs = pending
+            ready.synchronize()
+            rejected, sampled, positions = (x.tolist() for x in cpu_inputs)
         active = []
         updates = []
         for row, req_id in enumerate(input_batch.req_ids):
