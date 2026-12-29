@@ -175,15 +175,20 @@ class LEagleExecution:
                 groups.setdefault(heads, []).append(
                     (physical.view(-1, width), value.view(-1, width))
                 )
-        # A single local head already has contiguous position-major views.
-        if all(heads == 1 for heads in groups):
-            return False
+        # A TP shard can own a single KV head, either sharded or replicated.
+        # Its physical rows need no expansion by per-head offsets.
+        single_head_pairs = groups.pop(1, [])
         mappings = []
         for heads, pairs in groups.items():
             head = torch.arange(heads, dtype=torch.long, device=self.features.device)
             mappings.append((heads, head * self.capacity, head * tokens, pairs))
 
         def write(slots, positions, source):
+            if single_head_pairs:
+                dst = (slots * capacity + positions).view(-1, 1)
+                src = source.contiguous()
+                for target, values in single_head_pairs:
+                    scatter(target, dst, values.index_select(0, src))
             for heads, dst_offset, src_offset, pairs in mappings:
                 # Each (slot, head) has its own consecutive block of positions.
                 base = slots * (heads * capacity) + positions

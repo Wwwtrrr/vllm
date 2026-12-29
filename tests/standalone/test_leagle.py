@@ -1420,11 +1420,14 @@ def test_physical_updates_use_each_layers_local_geometry(local_heads):
             value.normal_()
     state.fast_dispatch = True
     original = copy.deepcopy(state)
+    writes = []
 
     def scatter(target, rows, values):
+        assert target.is_contiguous() and rows.is_contiguous()
+        writes.append(rows.numel())
         target.index_copy_(0, rows.flatten(), values)
 
-    assert state.prepare_flat_kv_update(scatter) == (max(local_heads) > 1)
+    assert state.prepare_flat_kv_update(scatter)
     # Include a non-monotone source, a short tail and a re-used slot.
     for updates in (
         [(4, "a", 0, 14, 17), (0, "b", 0, 0, 4), (2, "c", 0, 7, 9)],
@@ -1436,14 +1439,16 @@ def test_physical_updates_use_each_layers_local_geometry(local_heads):
             for a, b in zip(old, new):
                 assert torch.equal(a, b)
         assert torch.equal(original.context_storage, state.context_storage)
-    if max(local_heads) > 1:
-        # A new graph may have a different projection buffer or layout.
-        src = state.new_kv[0][0]
-        wrong = torch.empty_like(src, dtype=torch.float32)
-        for invalid in (wrong, src[..., 1:], src[:, :, :-1], src[0]):
-            state.new_kv = ((invalid, state.new_kv[0][1]), *state.new_kv[1:])
-            assert not state.prepare_flat_kv_update(scatter)
-            assert state.flat_kv_update is None
+    assert sorted(writes) == sorted(
+        size * heads for size in (9, 8) for heads in local_heads for _ in range(2)
+    )
+    # A new graph may have a different projection buffer or layout.
+    src = state.new_kv[0][0]
+    wrong = torch.empty_like(src, dtype=torch.float32)
+    for invalid in (wrong, src[..., 1:], src[:, :, :-1], src[0]):
+        state.new_kv = ((invalid, state.new_kv[0][1]), *state.new_kv[1:])
+        assert not state.prepare_flat_kv_update(scatter)
+        assert state.flat_kv_update is None
 
 
 @pytest.mark.parametrize(
@@ -1492,7 +1497,7 @@ def test_batched_cached_draft_matches_original_across_shapes(
             def scatter(target, rows, values):
                 target.index_copy_(0, rows.flatten(), values)
 
-            assert state.prepare_flat_kv_update(scatter) == (heads > 1)
+            assert state.prepare_flat_kv_update(scatter)
         manager = execution_module.LEagleOptimizedGraphRunner(
             state, TreeCPUReplayBackend()
         )
@@ -1868,9 +1873,12 @@ def test_tp_checkpoint_shards_and_rollouts_match_dense(tp, head, kv_heads):
             torch.testing.assert_close(logits, expected_logits, atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize("tp,kv_heads", [(2, 4), (4, 1)])
+@pytest.mark.parametrize(
+    "tp,kv_heads,dtype",
+    [(2, 4, torch.float32), (2, 2, torch.bfloat16), (4, 1, torch.float32)],
+)
 @torch.inference_mode()
-def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads):
+def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads, dtype):
     config = architecture(1, 1)
     config["transformer_layer_config"].update(num_key_value_heads=kv_heads)
     config.update(
@@ -1879,7 +1887,7 @@ def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads)
         candidate_head_top_k=3,
         candidate_rerank=False,
     )
-    dense = make_model(config)
+    dense = make_model(config).to(dtype=dtype)
     hub = ThreadTPCollectives(tp)
     cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
@@ -1894,11 +1902,12 @@ def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads)
         model = model_module.LEagleDraftModel(
             vllm_config=cfg, tp_group=hub.group(rank)
         ).eval()
+        model.to(dtype=dtype)
         model.load_weights(dense.state_dict().items())
         model.configure_inference(fused_projections=True, grouped_decode=True)
         models.append(model)
 
-    features = torch.randn(8, dense.fc.in_features)
+    features = torch.randn(8, dense.fc.in_features, dtype=dtype)
     positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2])
     anchors = torch.tensor([[5], [3]])
     expected = torch.cat(
@@ -1912,7 +1921,7 @@ def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads)
 
     @torch.inference_mode()
     def run(rank):
-        opts = dict(device="cpu", dtype=torch.float32)
+        opts = dict(device="cpu", dtype=dtype)
         state = execution_module.LEagleExecution(
             models[rank],
             context_module.LEagleContext(2, 9, 16, **opts),
@@ -1926,13 +1935,28 @@ def test_tp_fast_updates_match_dense_with_sharded_or_replicated_kv(tp, kv_heads)
         def scatter(target, rows, values):
             target.index_copy_(0, rows.flatten(), values)
 
-        assert state.prepare_flat_kv_update(scatter) == (kv_heads > tp)
-        state.project(features, positions)
-        state.update_batch([(1, "a", 0, 0, 5), (0, "b", 0, 5, 8)])
+        assert state.prepare_flat_kv_update(scatter)
+        manager = None
+        if dtype == torch.bfloat16:
+            manager = execution_module.LEagleOptimizedGraphRunner(
+                state, TreeCPUReplayBackend()
+            )
+            manager.capture()
+        state.project(features, positions, manager)
+        state.update_batch([(1, "a", 0, 0, 5), (0, "b", 0, 5, 8)], manager)
         result = torch.full((2, 7), -1, dtype=torch.long)
-        return state.propose([(0, 1), (1, 0)], anchors, result, 7)
+        return state.propose([(0, 1), (1, 0)], anchors, result, 7, manager)
 
-    for tokens in hub.run(run):
+    with patch.object(
+        model_module, "_single_token_gqa", wraps=model_module._single_token_gqa
+    ) as grouped:
+        outputs = hub.run(run)
+    if dtype == torch.bfloat16:
+        # Each TP=2 shard must keep one KV head for its two query heads.
+        assert grouped.called
+        query, key, value, _ = grouped.call_args.args
+        assert query.size(1) == 2 and key.size(1) == value.size(1) == 1
+    for tokens in outputs:
         assert torch.equal(tokens, expected)
 
 

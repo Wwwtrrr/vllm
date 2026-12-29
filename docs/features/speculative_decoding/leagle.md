@@ -136,8 +136,11 @@ The rollout graph gathers anchors by device slot indices. Slot/length metadata
 is uploaded together; host validation, request grouping and external input
 copies still remain outside capture. Each nonempty batch adds one cache-update
 replay, regardless of request count or the draft batching flag. Validation errors
-restore host context metadata before any device writes. K/V layout and generic
-IndexPut are unchanged; transpose costs still require hardware measurement.
+restore host context metadata before any device writes. The default K/V update
+uses IndexPut. A platform can opt into direct row scatter on contiguous
+head-major buffers before capture. The mapping uses each layer's local KV
+head count, including one sharded or replicated head per rank. The largest
+update bucket keeps IndexPut. Both paths preserve the same K/V layout.
 Requests are batched into batch-size and context-length buckets; each batch's
 K-token rollout is one FULL replay. Measure acceptance and output parity
 before using its latency as a serving benchmark.
