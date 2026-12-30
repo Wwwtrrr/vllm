@@ -103,6 +103,7 @@ def validate_leagle_runtime(config, *, validate_transfer=None):
 class LEagleSpeculator(DraftModelSpeculator):
     _in_pre_capture_warmup = False
     validate_transfer = None
+    supports_rank_local_pd = False
     pd_context = None
 
     def __init__(self, vllm_config, device):
@@ -147,6 +148,10 @@ class LEagleSpeculator(DraftModelSpeculator):
             from vllm.v1.worker.gpu.spec_decode.leagle.pd import LEaglePDContext
 
             self.pd_context = LEaglePDContext.register(self.vllm_config, self.model)
+            if self.pd_context.transfer_draft_kv and not self.supports_rank_local_pd:
+                raise ValueError(
+                    "LEAGLE PD draft KV requires an adapter with rank-local transfer"
+                )
             self.cache_only_layer_names = {self.pd_context.layer.layer_name}
             self.draft_attn_layer_names.update(self.cache_only_layer_names)
         options = self.execution_options
@@ -411,7 +416,7 @@ class LEagleSpeculator(DraftModelSpeculator):
             execution.update_batch(updates, self.graph_runner if full_draft else None)
             if pd is not None and pd.is_producer:
                 # Even K=0 chunked prefill must publish before finalize_step().
-                pd.publish(updates, projected)
+                pd.publish(updates, execution)
             return execution.propose(
                 active,
                 last_sampled,

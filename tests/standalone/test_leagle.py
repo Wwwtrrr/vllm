@@ -420,7 +420,7 @@ def test_proposer_uses_verified_prefix_and_bonus_anchor(runtime, full_draft):
         assert proposer.graph_runner.projection_replays == 3
 
 
-def _pd_proposer(runtime, model, slot, pages, *, producer):
+def _pd_proposer(runtime, model, slot, pages, *, producer, direct=False):
     opts = dict(dtype=model.fc.weight.dtype, device="cpu")
     proposer = runtime.LEagleSpeculator.__new__(runtime.LEagleSpeculator)
     proposer.model = model
@@ -431,9 +431,17 @@ def _pd_proposer(runtime, model, slot, pages, *, producer):
     proposer.num_speculative_steps = 7
     proposer.draft_tokens = torch.empty(2, 7, dtype=torch.long)
     # Simulate a separate hybrid cache group with padding between physical pages.
-    storage = torch.full((6, 1, 5, 16), -1.0, **opts)
+    width = model.fc.out_features
+    if direct:
+        width = sum(
+            2 * layer.self_attn.num_kv_heads * layer.self_attn.head_dim
+            for layer in model.layers
+        )
+    storage = torch.full((6, 1, 5, width), -1.0, **opts)
     layer = SimpleNamespace(layer_name="context", kv_cache=storage[:, :, :4])
-    proposer.pd_context = pd_module.LEaglePDContext(layer, is_producer=producer)
+    proposer.pd_context = pd_module.LEaglePDContext(
+        layer, is_producer=producer, transfer_draft_kv=direct
+    )
     groups = [
         SimpleNamespace(layer_names=["target"], block_size=8),
         SimpleNamespace(layer_names=["context"], block_size=4),
@@ -485,21 +493,28 @@ def _pd_step(proposer, slot, start, features, count):
 
 @pytest.mark.parametrize("producer_tokens", [10, 11])
 @pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
 @torch.inference_mode()
 def test_pd_chunked_prefill_matches_local_draft_after_page_remap(
-    runtime, producer_tokens, replay
+    runtime, producer_tokens, replay, direct, monkeypatch
 ):
+    if direct and replay:
+        # Force separate gathers of each page, including a partial final page.
+        monkeypatch.setattr(pd_module, "_RESTORE_CHUNK_BYTES", 1)
     model = make_model(architecture()).bfloat16()
     model.configure_inference(fused_projections=True)
     src, dst = [4, 2, 5], [3, 1, 2]
-    producer, sent = _pd_proposer(runtime, model, 0, src, producer=True)
-    consumer, received = _pd_proposer(runtime, model, 1, dst, producer=False)
+    producer, sent = _pd_proposer(runtime, model, 0, src, producer=True, direct=direct)
+    consumer, received = _pd_proposer(
+        runtime, model, 1, dst, producer=False, direct=direct
+    )
     if replay:
-        consumer.full_draft = True
-        consumer.graph_runner = execution_module.LEagleOptimizedGraphRunner(
-            consumer.execution, TreeCPUReplayBackend()
-        )
-        consumer.graph_runner.capture()
+        for proposer in (producer, consumer):
+            proposer.full_draft = True
+            proposer.graph_runner = execution_module.LEagleOptimizedGraphRunner(
+                proposer.execution, TreeCPUReplayBackend()
+            )
+            proposer.graph_runner.capture()
     # Reuse the same request ID and slots with a different prefix.
     for _ in range(2):
         features = torch.randn(11, 32, dtype=torch.bfloat16)
@@ -512,11 +527,16 @@ def test_pd_chunked_prefill_matches_local_draft_after_page_remap(
         received[dst] = sent[src]
         # Decode always recomputes the last token, even if P sent its page.
         consumer.add_request(1, _pd_request(dst, 10))
+        consumer.context.values[1].fill_(float("nan"))
         actual = _pd_step(consumer, 1, 10, features[10:], 7)
         prefix = model.project_context(features[None])
         expected = model.propose_context(prefix, torch.tensor([[7]]), 7)
         torch.testing.assert_close(actual, expected)
-        torch.testing.assert_close(consumer.context.values[1, :11], prefix[0])
+        if direct:
+            assert consumer.context.values[1, :10].isnan().all()
+            torch.testing.assert_close(consumer.context.values[1, 10], prefix[0, 10])
+        else:
+            torch.testing.assert_close(consumer.context.values[1, :11], prefix[0])
         kv = model.prepare_context_kv(prefix, torch.arange(11)[None])
         for cached, pair in zip(consumer.execution.prefix_kv, kv, strict=True):
             for tensor, value in zip(cached, pair, strict=True):
@@ -530,19 +550,18 @@ def test_pd_chunked_prefill_matches_local_draft_after_page_remap(
         torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("direct", [False, True])
 @torch.inference_mode()
-def test_pd_two_tp_ranks_restore_mixed_slots_without_collectives(runtime):
-    config = architecture(layers=1, loops=1)
+def test_pd_two_tp_ranks_restore_mixed_slots_without_collectives(runtime, direct):
+    config = architecture(layers=2, loops=1)
     dense = make_model(config).bfloat16()
     cfg = runtime_config()
     cfg.parallel_config.tensor_parallel_size = 2
     cfg.speculative_config.draft_model_config.hf_config.leagle_config = config
     hub = ThreadTPCollectives(2)
     # A longer remote prefix enters at row 0 (slot 1), followed by slot 0.
-    hidden = dense.project_context(torch.randn(9, 32, dtype=torch.bfloat16))
-    producer, sent = _pd_proposer(runtime, dense, 1, [4, 2, 3], producer=True)
-    producer.pd_context.tables.block_tables[1].gpu[0, 0] = 5
-    producer.pd_context.publish([(1, "a", 0, 0, 6), (0, "b", 0, 6, 9)], hidden)
+    features = torch.randn(9, 32, dtype=torch.bfloat16)
+    hidden = dense.project_context(features)
     for rank in range(2):
         shard = (
             model_module.LEagleDraftModel(vllm_config=cfg, tp_group=hub.group(rank))
@@ -550,27 +569,48 @@ def test_pd_two_tp_ranks_restore_mixed_slots_without_collectives(runtime):
             .bfloat16()
         )
         shard.load_weights(dense.state_dict().items())
-        consumer, received = _pd_proposer(runtime, shard, 1, [3, 5, 2], producer=False)
+        producer, sent = _pd_proposer(
+            runtime, shard, 1, [4, 2, 3], producer=True, direct=direct
+        )
+        producer.pd_context.tables.block_tables[1].gpu[0, 0] = 5
+        producer.execution.project(features[:4], torch.arange(4))
+        producer.pd_context.publish([(1, "a", 0, 0, 4)], producer.execution)
+        producer.execution.project(features[4:], torch.tensor([4, 5, 0, 1, 2]))
+        producer.pd_context.publish(
+            [(1, "a", 4, 0, 2), (0, "b", 0, 2, 5)], producer.execution
+        )
+        consumer, received = _pd_proposer(
+            runtime, shard, 1, [3, 5, 2], producer=False, direct=direct
+        )
         consumer.pd_context.tables.block_tables[1].gpu[0, 0] = 1
         received[[3, 5, 1]] = sent[[4, 2, 5]]
         for slot, req_id, blocks, length in ((0, "b", [1], 3), (1, "a", [3, 5], 6)):
             request = _pd_request(blocks, length)
             request.req_id = req_id
             consumer.add_request(slot, request)
-        consumer.pd_context.restore(
-            [(1, "a", 6, 0, 1), (0, "b", 3, 1, 2)], consumer.execution
-        )
+        # D has already projected the new suffix before restoring the prefix.
+        consumer.execution.project(features[:2], torch.tensor([6, 3]))
+        live = [t[:, :, :2] for pair in consumer.execution.new_kv for t in pair]
+        suffix = [t.clone() for t in live]
+        rotations = []
+        with shard.rotary_emb.register_forward_pre_hook(
+            lambda _, args, lengths=rotations: lengths.append(args[0].size(1))
+        ):
+            consumer.pd_context.restore(
+                [(1, "a", 6, 0, 1), (0, "b", 3, 1, 2)], consumer.execution
+            )
+        assert sum(rotations) == (0 if direct else 9)
+        torch.testing.assert_close(live, suffix, rtol=0, atol=0)
         assert consumer.context.lengths == [3, 6]
         for slot, prefix in ((1, hidden[:6]), (0, hidden[6:])):
             expected = dense.prepare_context_kv(
                 prefix[None], torch.arange(len(prefix))[None]
             )
-            for local, full in zip(
-                consumer.execution.prefix_kv[0], expected[0], strict=True
-            ):
-                torch.testing.assert_close(
-                    local[slot, :, : len(prefix)], full[0, rank : rank + 1]
-                )
+            for pair, ref in zip(consumer.execution.prefix_kv, expected, strict=True):
+                for local, full in zip(pair, ref, strict=True):
+                    torch.testing.assert_close(
+                        local[slot, :, : len(prefix)], full[0, rank : rank + 1]
+                    )
 
 
 def test_pd_rejects_missing_pages_and_wrong_decode_position(runtime):
@@ -603,11 +643,8 @@ def test_pd_rejects_virtual_prefill_and_skips_null_warmup_pages(runtime):
     assert (sent == -1).all()
 
 
-def test_pd_registration_matches_projection_across_peers(monkeypatch):
-    cfg = runtime_config()
-    cfg.model_config.hf_text_config = cfg.model_config.hf_config
-    cfg.kv_transfer_config = SimpleNamespace(is_kv_producer=True)
-    model = make_model(architecture()).bfloat16()
+@pytest.fixture
+def pd_config(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "vllm.config", SimpleNamespace(set_current_vllm_config=nullcontext)
     )
@@ -620,17 +657,63 @@ def test_pd_registration_matches_projection_across_peers(monkeypatch):
             )
         ),
     )
+    cfg = runtime_config()
+    cfg.model_config.hf_text_config = cfg.model_config.hf_config
+    cfg.kv_transfer_config = SimpleNamespace(
+        is_kv_producer=True, kv_connector_extra_config={}
+    )
+    return cfg
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_pd_registration_matches_projection_across_peers(pd_config, direct):
+    cfg = pd_config
+    if not direct:
+        extra = cfg.kv_transfer_config.kv_connector_extra_config
+        extra["leagle_transfer_draft_kv"] = False
+    model = make_model(architecture()).bfloat16()
     producer = pd_module.LEaglePDContext.register(cfg, model)
     assert producer.is_producer and producer.layer.is_draft_layer
-    assert (producer.layer.num_heads, producer.layer.head_size) == (1, 16)
+    assert producer.layer.num_heads == 1
+    assert producer.layer.head_size == (32 if direct else 16)
+    assert producer.layer.tp_replicated == (not direct)
     cfg.kv_transfer_config.is_kv_producer = False
     consumer = pd_module.LEaglePDContext.register(cfg, model)
     assert not consumer.is_producer
     assert consumer.layer.layer_name == producer.layer.layer_name
     with torch.no_grad():
+        model.layers[1].self_attn.k_proj.weight[0, 0] += 1
+    modified = pd_module.LEaglePDContext.register(cfg, model)
+    assert (modified.layer.layer_name != producer.layer.layer_name) == direct
+    with torch.no_grad():
         model.fc.weight[0, 0] += 1
     other = pd_module.LEaglePDContext.register(cfg, model)
     assert other.layer.layer_name != producer.layer.layer_name
+
+
+@torch.inference_mode()
+def test_pd_signature_matches_all_ranks_and_covers_remote_shards(pd_config):
+    cfg = pd_config
+    cfg.parallel_config.tensor_parallel_size = 2
+    hub = ThreadTPCollectives(2)
+    dense = make_model(architecture()).bfloat16()
+    shards = [
+        model_module.LEagleDraftModel(vllm_config=cfg, tp_group=hub.group(rank))
+        .eval()
+        .bfloat16()
+        for rank in range(2)
+    ]
+    for shard in shards:
+        shard.load_weights(dense.state_dict().items())
+
+    def register(rank):
+        return pd_module.LEaglePDContext.register(cfg, shards[rank]).layer.layer_name
+
+    first, second = hub.run(register)
+    assert first == second
+    shards[1].layers[0].self_attn.v_proj.weight[0, 0] += 1
+    changed, peer = hub.run(register)
+    assert changed == peer and changed != first
 
 
 def runtime_config():

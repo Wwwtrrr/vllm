@@ -66,11 +66,19 @@ cache format. Keep prefix caching and async scheduling disabled. The launcher
 is in the Ascend repository at
 `examples/disaggregated_prefill_v1/launch_leagle_pd.py`.
 
-The producer stores the projected auxiliary hidden states in an extra paged
-cache layer, including prefill chunks that produce no proposals. The consumer
-reconstructs rank-local draft KV in bounded chunks from the transferred prefix
-before appending its first verified tokens. The number of restored tokens is
-the scheduled computed prefix, which can be shorter than the prompt.
+By default the producer stores the draft keys and values it already computed
+in an extra paged cache layer, including prefill chunks that produce no
+proposals. Each decode rank pulls the corresponding prefill rank's pages.
+It copies the scheduled prefix into the draft attention buffers in bounded
+chunks, then appends the locally computed suffix. The scheduled prefix can be
+shorter than the prompt. Only the new suffix needs a draft KV projection.
+
+To compare with the previous behavior, pass `--projected-prefix` on both
+engines, or set `kv_connector_extra_config.leagle_transfer_draft_kv` to
+`false` on both sides. This transfers projected auxiliary hidden states and
+rebuilds the prefix KV on decode. The two formats have different cache layer
+names and cannot be mixed. Draft KV can take more or fewer bytes than the
+projected features depending on the physical layer count and local KV heads.
 
 ## Tensor parallelism
 
