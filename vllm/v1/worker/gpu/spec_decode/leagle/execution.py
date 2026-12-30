@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Incremental target KV and batched eager/FULL LEAGLE execution."""
 
+import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -19,6 +21,8 @@ class LEagleExecutionOptions:
     fused_rmsnorm: bool = True
     fused_add_rmsnorm: bool = False
     fused_swiglu: bool = False
+    share_prefix_kv: bool = False
+    extra_context_buckets: list[int] | None = None
 
     @classmethod
     def from_config(cls, config):
@@ -84,30 +88,64 @@ class LEagleExecution:
                 for layer in model.layers
             )
 
-        self.prefix_storage = tuple(
-            tuple(tensor.transpose(1, 2) for tensor in pair)
-            for pair in (
-                allocate_kv(requests + sink_rows, self.capacity)
-                if options.reuse_context_kv
-                else ()
-            )
+        # Only an unpadded batch covering the entire slot pool can append
+        # scratch KV in place. Inactive slots can have longer live prefixes.
+        eligible = (
+            options.share_prefix_kv
+            and self.batch_capacity == requests
+            and options.reuse_context_kv
+            and options.static_draft_kv
         )
-        self.prefix_kv = tuple(
-            tuple(tensor[:requests].transpose(1, 2) for tensor in pair)
-            for pair in self.prefix_storage
+        # Window cropping moves the start of a prefix. A single slot can
+        # still skip selection, but needs a separate workspace for the crop.
+        self.share_prefix_kv = eligible and all(
+            layer.self_attn.sliding_window is None for layer in model.layers
         )
-        self.new_kv = allocate_kv(1, max_tokens) if options.reuse_context_kv else ()
+        self.direct_prefix = self.share_prefix_kv or (eligible and requests == 1)
+        self.physical_slots = None
+        self.partial_attention = ()
+        self.batch_buckets = capture_buckets(self.batch_capacity)
+        rows = requests + sink_rows
+        self.kv_stride = (
+            self.capacity + tokens if self.share_prefix_kv else self.capacity
+        )
+        if self.share_prefix_kv and requests > 1:
+            # Never round a partial batch up to the in-place graph. This
+            # keeps graph selection independent of the runtime slot order.
+            if self.batch_buckets[-2] < requests - 1:
+                self.batch_buckets = (*self.batch_buckets[:-1], requests - 1, requests)
+            self.physical_slots = torch.arange(requests, device=device)
+            self.partial_attention = allocate_kv(requests - 1, self.kv_stride)
         self.workspace = (
             model.allocate_static_kv(
-                self.batch_capacity, self.capacity, tokens, dtype=dtype, device=device
+                rows if self.share_prefix_kv else self.batch_capacity,
+                self.capacity,
+                tokens,
+                dtype=dtype,
+                device=device,
             )
             if options.static_draft_kv
             else None
         )
+        if self.share_prefix_kv:
+            storage = self.workspace.attention
+        else:
+            storage = (
+                allocate_kv(rows, self.capacity) if options.reuse_context_kv else ()
+            )
+        self.prefix_storage = tuple(
+            tuple(t.transpose(1, 2) for t in pair) for pair in storage
+        )
+        self.prefix_kv = tuple(
+            tuple(t[:requests, :, : self.capacity] for t in pair) for pair in storage
+        )
+        self.new_kv = allocate_kv(1, max_tokens) if options.reuse_context_kv else ()
         if options.reuse_context_kv:
             model.validate_static_rollout()
         self.context_buckets = capture_buckets(self.capacity, minimum=128)
-        self.batch_buckets = capture_buckets(self.batch_capacity)
+        if options.extra_context_buckets:
+            extra = {n for n in options.extra_context_buckets if 0 < n <= self.capacity}
+            self.context_buckets = tuple(sorted(extra.union(self.context_buckets)))
         self.feature_buckets = capture_buckets(max_tokens)
         self.update_buckets = capture_buckets(max_tokens)
 
@@ -148,7 +186,8 @@ class LEagleExecution:
             return False
         groups: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
         tokens = self.projected.size(0)
-        capacity = self.capacity
+        # Physical rows include draft scratch space when sharing the prefix.
+        capacity = self.kv_stride
         for caches, values in zip(self.prefix_storage, self.new_kv, strict=True):
             if len(caches) != 2 or len(values) != 2:
                 return False
@@ -181,7 +220,7 @@ class LEagleExecution:
         mappings = []
         for heads, pairs in groups.items():
             head = torch.arange(heads, dtype=torch.long, device=self.features.device)
-            mappings.append((heads, head * self.capacity, head * tokens, pairs))
+            mappings.append((heads, head * capacity, head * tokens, pairs))
 
         def write(slots, positions, source):
             if single_head_pairs:
@@ -328,11 +367,48 @@ class LEagleExecution:
         else:
             self.update_forward(total)
 
+    def _gather_partial_attention(self, slots, capacity):
+        # Pack each bucket at the start of a separate buffer. Using a slice
+        # of the maximum-length layout would give index_select a strided out.
+        # Include the scratch tail, which is overwritten before attention.
+        width = capacity + self.tokens
+
+        def gather(source, buffer):
+            shape = (slots.size(0), source.size(1), width, source.size(3))
+            out = buffer.view(-1)[: math.prod(shape)].view(shape)
+            return torch.index_select(
+                source[: self.batch_capacity, :, :width], 0, slots, out=out
+            )
+
+        return tuple(
+            tuple(gather(t, dst) for t, dst in zip(pair, buffers))
+            for pair, buffers in zip(self.workspace.attention, self.partial_attention)
+        )
+
     def rollout_forward(self, batch, capacity):
         lengths = self.lengths[:batch]
         slots = self.slots[:batch]
-        state = self.context.values[slots, lengths - 1].unsqueeze(1)
-        if self.options.reuse_context_kv:
+        direct = self.direct_prefix and batch == self.batch_capacity
+        # Full batches use physical order for all large tensors. Only the
+        # small draft token output needs to return to scheduler order.
+        reorder = direct and self.physical_slots is not None
+        rows = self.physical_slots if reorder else slots
+        state = self.context.values[rows, lengths - 1].unsqueeze(1)
+        workspace = (
+            self.workspace.view(batch, capacity, self.tokens)
+            if self.workspace is not None
+            else None
+        )
+        if direct:
+            kv = tuple(
+                tuple(t[:, :, :capacity] for t in pair) for pair in self.prefix_kv
+            )
+        elif self.share_prefix_kv:
+            workspace.attention = self._gather_partial_attention(slots, capacity)
+            kv = tuple(
+                tuple(t[:, :, :capacity] for t in pair) for pair in workspace.attention
+            )
+        elif self.options.reuse_context_kv:
             kv = tuple(
                 tuple(t[:, :, :capacity].index_select(0, slots) for t in pair)
                 for pair in self.prefix_kv
@@ -343,23 +419,46 @@ class LEagleExecution:
                 batch, -1
             )
             kv = self.model.prepare_context_kv(context, positions)
-        workspace = (
-            self.workspace.view(batch, capacity, self.tokens)
-            if self.workspace is not None
-            else None
-        )
-        return self.model.propose_cached(
+        proposals = self.model.propose_cached(
             state,
             kv,
             lengths,
-            self.anchor.index_select(0, slots),
+            self.anchor if direct else self.anchor.index_select(0, slots),
             self.tokens,
             workspace,
+            prefix_in_workspace=self.share_prefix_kv,
         )
+        return proposals.index_select(0, slots) if reorder else proposals
+
+    @contextmanager
+    def preserve_capture_prefix(self, batch, capacity):
+        # During replay the valid prefix ends at or before the bucket boundary.
+        # Recapture can visit a smaller bucket with a longer live request.
+        saved = []
+        if (
+            self.share_prefix_kv
+            and batch == self.batch_capacity
+            and capacity < self.capacity
+        ):
+            for pair in self.prefix_kv:
+                for t in pair:
+                    tail = t[:, :, capacity : capacity + self.tokens]
+                    saved.append((tail, tail.clone()))
+        try:
+            yield
+        finally:
+            for tail, original in saved:
+                tail.copy_(original)
 
     @torch.inference_mode()
     def stage(self, slots, batch):
         device = self.slots.device
+        # update_batch validates that all active slots are distinct.
+        lengths = (
+            self.context.lengths
+            if self.physical_slots is not None and batch == self.batch_capacity
+            else [self.context.lengths[slot] for slot in slots]
+        )
         if self.fast_dispatch:
             # Use a contiguous destination even when batch < batch_capacity.
             # Pin fresh sources so that no replay waits for a blocking H2D.
@@ -372,15 +471,13 @@ class LEagleExecution:
             array = meta.numpy()
             n = len(slots)
             array[0, :n] = slots
-            array[1, :n] = [self.context.lengths[slot] for slot in slots]
+            array[1, :n] = lengths
             array[0, n:] = 0
             array[1, n:] = 1
             self.batch_metadata.copy_(meta, non_blocking=True)
             return
         padded_slots = slots + [0] * (batch - len(slots))
-        lengths = [self.context.lengths[slot] for slot in slots] + [1] * (
-            batch - len(slots)
-        )
+        lengths = lengths + [1] * (batch - len(slots))
         self.batch_metadata[:, :batch].copy_(
             torch.tensor([padded_slots, lengths], device=device)
         )
@@ -468,11 +565,12 @@ class LEagleOptimizedGraphRunner(CudaGraphManager):
         for batch in reversed(state.batch_buckets):
             for capacity in reversed(state.context_buckets):
                 state.lengths[:batch].fill_(capacity)
-                self.rollouts[batch, capacity] = self.backend.capture(
-                    lambda batch=batch, capacity=capacity: state.rollout_forward(
-                        batch, capacity
+                with state.preserve_capture_prefix(batch, capacity):
+                    self.rollouts[batch, capacity] = self.backend.capture(
+                        lambda batch=batch, capacity=capacity: state.rollout_forward(
+                            batch, capacity
+                        )
                     )
-                )
 
     def _ready(self):
         if self.needs_capture():

@@ -8,7 +8,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import field
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
-from pydantic import Field, SkipValidation, field_validator, model_validator
+from pydantic import (
+    Field,
+    PositiveInt,
+    SkipValidation,
+    field_validator,
+    model_validator,
+)
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
@@ -752,6 +758,10 @@ class SpeculativeConfig:
     """Reuse target-conditioned LEAGLE prefix KV across proposal rounds."""
     leagle_static_draft_kv: bool = True
     """Use fixed inference buffers for draft KV."""
+    leagle_share_prefix_kv: bool = False
+    """Share verified KV with the static draft workspace for full batches."""
+    leagle_extra_context_buckets: list[PositiveInt] | None = None
+    """Additional context lengths for optimized LEAGLE rollouts, in tokens."""
     leagle_batch_drafts: bool = True
     """Batch LEAGLE proposals and FULL replay."""
     leagle_fused_projections: bool = True

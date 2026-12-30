@@ -802,7 +802,15 @@ class LEagleDraftModel(nn.Module):
 
     @torch.inference_mode()
     def propose_cached(
-        self, state, context_kvs, lengths, anchor, num_tokens, workspace=None
+        self,
+        state,
+        context_kvs,
+        lengths,
+        anchor,
+        num_tokens,
+        workspace=None,
+        *,
+        prefix_in_workspace=False,
     ):
         """Batched rollout from projected target KV; synthetic KV is never promoted."""
         if len(context_kvs) != len(self.layers):
@@ -854,7 +862,7 @@ class LEagleDraftModel(nn.Module):
                 ),
                 dim=-1,
             )[:, None, None, :]
-        if workspace is not None:
+        if workspace is not None and not prefix_in_workspace:
             workspace.begin_round(cropped_kvs)
         for step in range(num_tokens):
             query = query_positions[:, step : step + 1]

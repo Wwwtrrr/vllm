@@ -9,6 +9,7 @@ import torch
 from transformers import Qwen3Config
 
 from vllm.compilation.backends import set_model_tag
+from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.v1.worker.gpu.spec_decode.leagle.context import LEagleContext
 from vllm.v1.worker.gpu.spec_decode.leagle.execution import (
@@ -22,6 +23,8 @@ from vllm.v1.worker.gpu.spec_decode.leagle.graph import (
     NativeLEagleGraphBackend,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+logger = init_logger(__name__)
 
 
 def validate_leagle_runtime(config):
@@ -160,6 +163,18 @@ class LEagleSpeculator(DraftModelSpeculator):
                 dtype=self.dtype,
                 device=self.device,
             )
+            if options.share_prefix_kv or options.extra_context_buckets:
+                logger.info(
+                    "LEAGLE draft direct_prefix=%s, shared_workspace=%s, "
+                    "direct_batch=%s, batch_buckets=%s, context_buckets=%s",
+                    self.execution.direct_prefix,
+                    self.execution.share_prefix_kv,
+                    self.execution.batch_capacity
+                    if self.execution.direct_prefix
+                    else None,
+                    self.execution.batch_buckets,
+                    self.execution.context_buckets,
+                )
         elif self.full_draft:
             self.graph_inputs = LEagleGraphInputs.allocate(
                 self.model,

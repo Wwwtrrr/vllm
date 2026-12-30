@@ -858,6 +858,231 @@ def test_optimized_serving_matches_reference_across_requests_and_rounds(
         assert len(projected_sizes) == 4
 
 
+@pytest.mark.parametrize("heads,loops,window", [(1, 1, None), (2, 2, None), (1, 1, 16)])
+@pytest.mark.parametrize("replay", [False, True])
+@torch.inference_mode()
+def test_single_slot_prefix_across_bucket_changes(heads, loops, window, replay):
+    config = architecture(1, loops, window=window)
+    config["transformer_layer_config"]["num_key_value_heads"] = heads
+    opts = dict(dtype=torch.bfloat16, device="cpu")
+    model = make_model(config).to(**opts)
+    model.configure_inference(fused_projections=True, grouped_decode=True)
+
+    def make_state(share):
+        return execution_module.LEagleExecution(
+            model,
+            context_module.LEagleContext(1, 144, 16, **opts),
+            128,
+            7,
+            execution_module.LEagleExecutionOptions(
+                share_prefix_kv=share, extra_context_buckets=[141]
+            ),
+            **opts,
+        )
+
+    baseline, state = make_state(False), make_state(True)
+    assert state.prepare_flat_kv_update(
+        lambda target, rows, values: target.index_copy_(0, rows.flatten(), values)
+    )
+    for prefix, work in zip(state.prefix_kv[0], state.workspace.attention[0]):
+        assert (prefix.data_ptr() == work.data_ptr()) == (window is None)
+    manager = None
+    if replay:
+        manager = execution_module.LEagleOptimizedGraphRunner(
+            state, TreeCPUReplayBackend()
+        )
+        manager.capture()
+
+    # Grow past the 128 bucket, rewind across it, refill and reuse the slot.
+    for start, n in [(0, 128), (128, 9), (123, 3), (126, 8), (134, 10), (0, 5)]:
+        features = torch.randn(n, 32, **opts)
+        positions = torch.arange(start, start + n)
+        outputs = []
+        for engine, graphs in ((baseline, None), (state, manager)):
+            engine.project(features, positions, graphs)
+            engine.update(0, "request", start, 0, n, graphs)
+            outputs.append(
+                engine.propose(
+                    [(0, 0)],
+                    torch.tensor([[3]]),
+                    torch.zeros(1, 7, dtype=torch.long),
+                    7,
+                    graphs,
+                )
+            )
+        assert torch.equal(*outputs)
+        if replay and start + n == 144:
+            manager = execution_module.LEagleOptimizedGraphRunner(
+                state, TreeCPUReplayBackend()
+            )
+            manager.capture()
+        for old, new in zip(baseline.prefix_kv[0], state.prefix_kv[0]):
+            assert torch.equal(old[:, :, : start + n], new[:, :, : start + n])
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("heads,loops", [(1, 1), (2, 2)])
+@torch.inference_mode()
+def test_multi_slot_prefix_replay_and_partial_batches(replay, heads, loops):
+    config = architecture(1, loops)
+    config["transformer_layer_config"]["num_key_value_heads"] = heads
+    opts = dict(dtype=torch.bfloat16, device="cpu")
+    model = make_model(config).to(**opts)
+    model.configure_inference(fused_projections=True, grouped_decode=True)
+
+    def make_state(share):
+        return execution_module.LEagleExecution(
+            model,
+            context_module.LEagleContext(6, 144, 16, **opts),
+            144,
+            7,
+            execution_module.LEagleExecutionOptions(
+                share_prefix_kv=share, extra_context_buckets=[141]
+            ),
+            **opts,
+        )
+
+    baseline, state = make_state(False), make_state(True)
+    assert state.share_prefix_kv
+    assert state.batch_buckets == (1, 2, 4, 5, 6)
+    state.fast_dispatch = replay
+    assert state.prepare_flat_kv_update(
+        lambda target, rows, values: target.index_copy_(0, rows.flatten(), values)
+    )
+    manager = None
+    if replay:
+        manager = execution_module.LEagleOptimizedGraphRunner(
+            state, TreeCPUReplayBackend()
+        )
+        manager.capture()
+
+    def update(slot, start, size):
+        features = torch.randn(size, 32, **opts)
+        for engine, graphs in ((baseline, None), (state, manager)):
+            engine.project(features, torch.arange(start, start + size), graphs)
+            engine.update(slot, f"req-{slot}", start, 0, size, graphs)
+
+    def compare(active, count=7):
+        anchors = torch.tensor([[1], [3], [8], [9], [6], [2]])
+        results = [
+            engine.propose(active, anchors, torch.full((6, 7), -1), count, graphs)
+            for engine, graphs in ((baseline, None), (state, manager))
+        ]
+        assert torch.equal(*results)
+        for slot, length in enumerate(state.context.lengths):
+            for old, new in zip(baseline.prefix_kv[0], state.prefix_kv[0]):
+                assert torch.equal(old[slot, :, :length], new[slot, :, :length])
+
+    for slot, size in enumerate((144, 16, 27, 15, 10, 8)):
+        update(slot, 0, size)
+    compare(list(enumerate([5, 3, 2, 1, 0, 4])))
+    # Slot zero holds a longer live request and cannot be used for padding.
+    compare(list(enumerate([4, 5, 3, 1, 2])))
+    compare([(0, 5), (2, 1), (4, 3)], count=4)
+    compare([(2, 4)])
+    if replay:
+        manager = execution_module.LEagleOptimizedGraphRunner(
+            state, TreeCPUReplayBackend()
+        )
+        manager.capture()
+    compare(list(enumerate(range(6))))
+    update(0, 123, 4)
+    compare(list(enumerate(reversed(range(6)))))
+    update(0, 127, 11)
+    compare([(1, 0), (3, 4)])
+    update(4, 0, 3)
+    compare(list(enumerate([1, 2, 4, 5, 3, 0])))
+
+
+@pytest.mark.parametrize("slots,active", [(1, [0]), (4, [3, 1, 2, 0]), (4, [3, 1])])
+@torch.inference_mode()
+def test_shared_prefix_rollout_avoids_large_kv_transfers(slots, active):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class PrefixTransfers(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.operations = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            transfers = (
+                torch.ops.aten.index_select.default,
+                torch.ops.aten.index_select.out,
+                torch.ops.aten.copy_.default,
+            )
+            if func in transfers and args[0].ndim == 4 and args[0].size(2) >= 128:
+                if func == torch.ops.aten.index_select.out:
+                    assert kwargs["out"].is_contiguous()
+                self.operations.append(func)
+            return func(*args, **(kwargs or {}))
+
+    opts = dict(dtype=torch.bfloat16, device="cpu")
+    model = make_model(architecture(1, 1)).to(**opts)
+    model.configure_inference(grouped_decode=True)
+    for share in (False, True):
+        engine = execution_module.LEagleExecution(
+            model,
+            context_module.LEagleContext(slots, 256, 16, **opts),
+            8,
+            3,
+            execution_module.LEagleExecutionOptions(share_prefix_kv=share),
+            **opts,
+        )
+        engine.project(torch.randn(8, 32, **opts), torch.arange(8))
+        for slot in range(slots):
+            engine.update(slot, f"r-{slot}", 0, 0, 8)
+        with PrefixTransfers() as trace:
+            engine.propose(
+                list(enumerate(active)),
+                torch.full((slots, 1), 3),
+                torch.zeros(slots, 3, dtype=torch.long),
+                3,
+            )
+        if not share:
+            assert len(trace.operations) == 4
+        elif len(active) == slots:
+            assert not trace.operations
+        else:
+            assert trace.operations == [torch.ops.aten.index_select.out] * 2
+
+
+@pytest.mark.parametrize(
+    "window,options",
+    [
+        (None, {"batch_drafts": False}),
+        (None, {"reuse_context_kv": False}),
+        (None, {"static_draft_kv": False}),
+        (4, {}),
+    ],
+)
+@torch.inference_mode()
+def test_extra_context_buckets_keep_multi_slot_selection(window, options):
+    opts = dict(dtype=torch.float32, device="cpu")
+    model = make_model(architecture(1, 1, window=window))
+    state = execution_module.LEagleExecution(
+        model,
+        context_module.LEagleContext(2, 512, 16, **opts),
+        16,
+        3,
+        execution_module.LEagleExecutionOptions(
+            **options,
+            share_prefix_kv=True,
+            extra_context_buckets=[384, 160, 160, 512, 1024],
+        ),
+        **opts,
+    )
+    assert state.context_buckets == (128, 160, 256, 384, 512)
+    assert not state.share_prefix_kv and not state.direct_prefix
+    assert not state.partial_attention
+    features = torch.randn(9, 32)
+    state.project(features, torch.arange(9))
+    state.update(1, "second", 0, 0, 9)
+    anchors = torch.tensor([[5], [3]])
+    expected = model.propose_context(state.context.values[1:2, :9], anchors[1:], 3)
+    actual = state.propose([(0, 1)], anchors, torch.zeros(1, 3, dtype=torch.long), 3)
+    assert torch.equal(actual, expected)
+
+
 @torch.inference_mode()
 def test_cache_graph_padding_and_recapture_preserve_live_requests():
     model = make_model(architecture(2, 2, window=4))

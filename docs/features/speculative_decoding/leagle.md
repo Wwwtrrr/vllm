@@ -295,6 +295,42 @@ the window and masks it using absolute token positions. Full-attention layers us
 the entire visible prefix. A layer visited once per draft step appends its draft
 K/V directly to the static attention workspace.
 
+Two optional `speculative_config` settings target long contexts. Both are off
+by default. To compare them, first enable sharing alone and then add a bucket
+near the input length plus the expected output length.
+
+```python
+speculative_config.update(
+    leagle_share_prefix_kv=True,
+    leagle_extra_context_buckets=[69632],
+)
+```
+
+Sharing requires context KV reuse and static draft KV. With multiple slots,
+keep `leagle_batch_drafts=True` and use a drafter with full attention in every
+layer. The target can still use hybrid attention. The startup log reports
+`direct_batch`, the number of active proposals needed for direct access.
+
+- When all slots propose, the drafter reads verified KV in physical slot
+  order and returns the small token tensor in scheduler order. Scratch KV
+  starts at the context bucket boundary. Only verified updates advance the
+  visible length.
+- A partial batch selects K and V directly into a separate attention buffer
+  to protect longer, inactive prefixes. The buffer holds up to
+  `max_num_seqs - 1` rows. With four slots, the draft batch buckets become
+  `[1, 2, 3, 4]` so three requests never replay the four-slot graph. This can
+  add one capture per context bucket. No extra target graph size is required
+  for this change.
+- With a sliding-window drafter, multiple slots retain the original path.
+  A single slot can skip selection but still needs storage for cropped KV.
+
+Extra buckets apply to optimized draft rollouts, independently of the target
+graph capture sizes. For example, at `max_model_len=135168`, a 65,537-token
+prefix selects 69,632 instead of 131,072 with the setting above. Duplicate
+sizes and sizes above the context limit add no graphs. Each additional size
+costs one rollout graph per draft batch bucket in graph mode. Omit the list
+when the configured maximum already covers the desired boundary.
+
 On Ascend, `leagle_fused_add_rmsnorm` and `leagle_fused_swiglu` in
 `speculative_config` opt into native residual-add/RMSNorm and SwiGLU kernels.
 Both default to `false`. SwiGLU requires `leagle_fused_projections=true` and a
