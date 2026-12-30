@@ -42,6 +42,7 @@ model_module = load_file("leagle_model", "vllm/model_executor/models/qwen3_leagl
 context_module = load_file(
     "leagle_context", "vllm/v1/worker/gpu/spec_decode/leagle/context.py"
 )
+pd_module = load_file("leagle_pd", "vllm/v1/worker/gpu/spec_decode/leagle/pd.py")
 algos = load_file(
     "leagle_algos", "vllm/transformers_utils/configs/speculators/algos.py"
 )
@@ -417,6 +418,219 @@ def test_proposer_uses_verified_prefix_and_bonus_anchor(runtime, full_draft):
     if full_draft:
         assert proposer.graph_runner.proposal_replays == 2
         assert proposer.graph_runner.projection_replays == 3
+
+
+def _pd_proposer(runtime, model, slot, pages, *, producer):
+    opts = dict(dtype=model.fc.weight.dtype, device="cpu")
+    proposer = runtime.LEagleSpeculator.__new__(runtime.LEagleSpeculator)
+    proposer.model = model
+    proposer.context = context_module.LEagleContext(2, 32, 16, **opts)
+    proposer.execution = execution_module.LEagleExecution(
+        model, proposer.context, 5, 7, execution_module.LEagleExecutionOptions(), **opts
+    )
+    proposer.num_speculative_steps = 7
+    proposer.draft_tokens = torch.empty(2, 7, dtype=torch.long)
+    # Simulate a separate hybrid cache group with padding between physical pages.
+    storage = torch.full((6, 1, 5, 16), -1.0, **opts)
+    layer = SimpleNamespace(layer_name="context", kv_cache=storage[:, :, :4])
+    proposer.pd_context = pd_module.LEaglePDContext(layer, is_producer=producer)
+    groups = [
+        SimpleNamespace(layer_names=["target"], block_size=8),
+        SimpleNamespace(layer_names=["context"], block_size=4),
+    ]
+    table = torch.zeros(2, 3, dtype=torch.int32)
+    table[slot] = torch.tensor(pages)
+    tables = SimpleNamespace(
+        block_tables=[None, SimpleNamespace(gpu=table)],
+        num_blocks=SimpleNamespace(np=np.array([[0, 0], [3, 3]])),
+        block_sizes=[8, 4],
+    )
+    proposer.pd_context.bind(SimpleNamespace(kv_cache_groups=groups), tables)
+    return proposer, storage
+
+
+def _pd_request(pages, computed):
+    return SimpleNamespace(
+        req_id="req",
+        num_computed_tokens=computed,
+        packed_block_ids=([], pages),
+        sampling_params=None,
+    )
+
+
+def _pd_step(proposer, slot, start, features, count):
+    size = len(features)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        req_ids=["req"],
+        idx_mapping_np=np.array([slot]),
+        positions=torch.arange(start, start + size),
+        query_start_loc_np=np.array([0, size]),
+    )
+    return proposer.propose(
+        batch,
+        {},
+        {},
+        None,
+        [features[:, 16:], features[:, :16]],
+        torch.tensor([int(count > 0)]),
+        torch.tensor([0]),
+        torch.tensor([[3], [7]]),
+        None,
+        None,
+        None,
+        num_speculative_tokens=count,
+    )
+
+
+@pytest.mark.parametrize("producer_tokens", [10, 11])
+@pytest.mark.parametrize("replay", [False, True])
+@torch.inference_mode()
+def test_pd_chunked_prefill_matches_local_draft_after_page_remap(
+    runtime, producer_tokens, replay
+):
+    model = make_model(architecture()).bfloat16()
+    model.configure_inference(fused_projections=True)
+    src, dst = [4, 2, 5], [3, 1, 2]
+    producer, sent = _pd_proposer(runtime, model, 0, src, producer=True)
+    consumer, received = _pd_proposer(runtime, model, 1, dst, producer=False)
+    if replay:
+        consumer.full_draft = True
+        consumer.graph_runner = execution_module.LEagleOptimizedGraphRunner(
+            consumer.execution, TreeCPUReplayBackend()
+        )
+        consumer.graph_runner.capture()
+    # Reuse the same request ID and slots with a different prefix.
+    for _ in range(2):
+        features = torch.randn(11, 32, dtype=torch.bfloat16)
+        producer.add_request(0, _pd_request(src, 0))
+        for start in range(0, producer_tokens, 5):
+            chunk = features[start : min(start + 5, producer_tokens)]
+            assert (_pd_step(producer, 0, start, chunk, 0) == -1).all()
+        assert (sent[:, :, 4] == -1).all()
+        assert (sent[0] == -1).all()
+        received[dst] = sent[src]
+        # Decode always recomputes the last token, even if P sent its page.
+        consumer.add_request(1, _pd_request(dst, 10))
+        actual = _pd_step(consumer, 1, 10, features[10:], 7)
+        prefix = model.project_context(features[None])
+        expected = model.propose_context(prefix, torch.tensor([[7]]), 7)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(consumer.context.values[1, :11], prefix[0])
+        kv = model.prepare_context_kv(prefix, torch.arange(11)[None])
+        for cached, pair in zip(consumer.execution.prefix_kv, kv, strict=True):
+            for tensor, value in zip(cached, pair, strict=True):
+                torch.testing.assert_close(tensor[1, :, :11], value[0])
+        # The next step must use the local prefix, with no second remote read.
+        received.fill_(float("nan"))
+        step = torch.randn(1, 32, dtype=torch.bfloat16)
+        actual = _pd_step(consumer, 1, 11, step, 7)
+        prefix = model.project_context(torch.cat([features, step])[None])
+        expected = model.propose_context(prefix, torch.tensor([[7]]), 7)
+        torch.testing.assert_close(actual, expected)
+
+
+@torch.inference_mode()
+def test_pd_two_tp_ranks_restore_mixed_slots_without_collectives(runtime):
+    config = architecture(layers=1, loops=1)
+    dense = make_model(config).bfloat16()
+    cfg = runtime_config()
+    cfg.parallel_config.tensor_parallel_size = 2
+    cfg.speculative_config.draft_model_config.hf_config.leagle_config = config
+    hub = ThreadTPCollectives(2)
+    # A longer remote prefix enters at row 0 (slot 1), followed by slot 0.
+    hidden = dense.project_context(torch.randn(9, 32, dtype=torch.bfloat16))
+    producer, sent = _pd_proposer(runtime, dense, 1, [4, 2, 3], producer=True)
+    producer.pd_context.tables.block_tables[1].gpu[0, 0] = 5
+    producer.pd_context.publish([(1, "a", 0, 0, 6), (0, "b", 0, 6, 9)], hidden)
+    for rank in range(2):
+        shard = (
+            model_module.LEagleDraftModel(vllm_config=cfg, tp_group=hub.group(rank))
+            .eval()
+            .bfloat16()
+        )
+        shard.load_weights(dense.state_dict().items())
+        consumer, received = _pd_proposer(runtime, shard, 1, [3, 5, 2], producer=False)
+        consumer.pd_context.tables.block_tables[1].gpu[0, 0] = 1
+        received[[3, 5, 1]] = sent[[4, 2, 5]]
+        for slot, req_id, blocks, length in ((0, "b", [1], 3), (1, "a", [3, 5], 6)):
+            request = _pd_request(blocks, length)
+            request.req_id = req_id
+            consumer.add_request(slot, request)
+        consumer.pd_context.restore(
+            [(1, "a", 6, 0, 1), (0, "b", 3, 1, 2)], consumer.execution
+        )
+        assert consumer.context.lengths == [3, 6]
+        for slot, prefix in ((1, hidden[:6]), (0, hidden[6:])):
+            expected = dense.prepare_context_kv(
+                prefix[None], torch.arange(len(prefix))[None]
+            )
+            for local, full in zip(
+                consumer.execution.prefix_kv[0], expected[0], strict=True
+            ):
+                torch.testing.assert_close(
+                    local[slot, :, : len(prefix)], full[0, rank : rank + 1]
+                )
+
+
+def test_pd_rejects_missing_pages_and_wrong_decode_position(runtime):
+    pages = [3, 1, 2]
+    consumer, _ = _pd_proposer(
+        runtime, make_model(architecture()), 1, pages, producer=False
+    )
+    with pytest.raises(RuntimeError, match="missing transferred prefix blocks"):
+        consumer.add_request(1, _pd_request(pages[:2], 10))
+    consumer.add_request(1, _pd_request(pages, 10))
+    with pytest.raises(RuntimeError, match="first decode position"):
+        _pd_step(consumer, 1, 9, torch.randn(1, 32), 7)
+    assert consumer.context.lengths[1] == 0
+
+
+def test_pd_rejects_virtual_prefill_and_skips_null_warmup_pages(runtime):
+    pages = [3, 1, 2]
+    model = make_model(architecture())
+    consumer, _ = _pd_proposer(runtime, model, 1, pages, producer=False)
+    request = _pd_request(pages, 10)
+    request.sampling_params = SimpleNamespace(
+        extra_args={"kv_transfer_params": {"do_virtual": True}}
+    )
+    with pytest.raises(RuntimeError, match="real prefix transfer"):
+        consumer.add_request(1, request)
+    producer, sent = _pd_proposer(runtime, model, 0, pages, producer=True)
+    producer.pd_context.tables.redirect_writes_to_null_block = True
+    producer.add_request(0, _pd_request([0], 0))
+    _pd_step(producer, 0, 0, torch.randn(3, 32), 0)
+    assert (sent == -1).all()
+
+
+def test_pd_registration_matches_projection_across_peers(monkeypatch):
+    cfg = runtime_config()
+    cfg.model_config.hf_text_config = cfg.model_config.hf_config
+    cfg.kv_transfer_config = SimpleNamespace(is_kv_producer=True)
+    model = make_model(architecture()).bfloat16()
+    monkeypatch.setitem(
+        sys.modules, "vllm.config", SimpleNamespace(set_current_vllm_config=nullcontext)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.models.extract_hidden_states",
+        SimpleNamespace(
+            CacheOnlyAttentionLayer=lambda prefix, **kw: SimpleNamespace(
+                layer_name=prefix, **kw
+            )
+        ),
+    )
+    producer = pd_module.LEaglePDContext.register(cfg, model)
+    assert producer.is_producer and producer.layer.is_draft_layer
+    assert (producer.layer.num_heads, producer.layer.head_size) == (1, 16)
+    cfg.kv_transfer_config.is_kv_producer = False
+    consumer = pd_module.LEaglePDContext.register(cfg, model)
+    assert not consumer.is_producer
+    assert consumer.layer.layer_name == producer.layer.layer_name
+    with torch.no_grad():
+        model.fc.weight[0, 0] += 1
+    other = pd_module.LEaglePDContext.register(cfg, model)
+    assert other.layer.layer_name != producer.layer.layer_name
 
 
 def runtime_config():

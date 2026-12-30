@@ -798,6 +798,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_attn_layer_names = self.speculator.draft_attn_layer_names
             if self.speculator.speculative_config.prefill_context_kv_only:
                 no_attn_metadata_layer_names = draft_attn_layer_names
+            else:
+                # Transfer-only layers own pages but never execute attention.
+                no_attn_metadata_layer_names = getattr(
+                    self.speculator, "cache_only_layer_names", set()
+                )
         # Metadata builders select attention kernels that need JIT warmup.
         with self.jit_warmup_registry.activate():
             (

@@ -54,9 +54,23 @@ and FULL graph boundaries are unchanged by the single-step interface.
 The implementation uses Model Runner V2, PyTorch SDPA, equal target/draft TP,
 PP=DCP=PCP=1, and greedy draft proposals. Target sampling still uses
 vLLM's normal verifier/rejection sampler; greedy draft probabilities are one-hot.
-Prefix caching, remote KV transfer, target LoRA, watermarking, quantized drafts,
-parallel drafting and adaptive verification are rejected. Paged draft attention
-is not implemented.
+Prefix caching, target LoRA, watermarking, quantized drafts, parallel drafting
+and adaptive verification are rejected. Draft attention still uses dense KV.
+
+## Disaggregated prefill on Ascend
+
+Remote KV transfer requires an adapter that also transfers LEAGLE context.
+The paired Ascend plugin implements this for MooncakeConnectorV2 pull.
+Both engines need the same target, LEAGLE checkpoint, TP size and BF16
+cache format. Keep prefix caching and async scheduling disabled. The launcher
+is in the Ascend repository at
+`examples/disaggregated_prefill_v1/launch_leagle_pd.py`.
+
+The producer stores the projected auxiliary hidden states in an extra paged
+cache layer, including prefill chunks that produce no proposals. The consumer
+reconstructs rank-local draft KV in bounded chunks from the transferred prefix
+before appending its first verified tokens. The number of restored tokens is
+the scheduled computed prefix, which can be shorter than the prompt.
 
 ## Tensor parallelism
 
