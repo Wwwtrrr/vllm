@@ -758,6 +758,8 @@ class SpeculativeConfig:
     """Reuse target-conditioned LEAGLE prefix KV across proposal rounds."""
     leagle_static_draft_kv: bool = True
     """Use fixed inference buffers for draft KV."""
+    leagle_draft_paged_fa3: bool = False
+    """Use private paged FA3 for full-attention Ascend LEAGLE drafts."""
     leagle_share_prefix_kv: bool | None = None
     """Share verified KV with the static draft workspace for full batches.
     Auto for long-context Ascend drafts. False forces separate storage."""

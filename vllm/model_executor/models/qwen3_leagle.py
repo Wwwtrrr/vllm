@@ -318,6 +318,9 @@ class LEagleAttention(nn.Module):
         else:
             query, key = rotated
         value = value.view(shape).transpose(1, 2)
+        if callable(context_kv):
+            output, present = context_kv(query, key, value, past_kv)
+            return self.o_proj(output.reshape(*hidden.shape[:2], -1)), present
         if static_kv is not None:
             if torch.is_grad_enabled():
                 raise ValueError("Static draft KV is inference-only")
@@ -685,7 +688,8 @@ class LEagleDraftModel(nn.Module):
             input_ids: Known target-vocabulary token IDs, shaped [B, 1].
             positions: Absolute token positions, shaped [B, 1].
             hidden_states: Previous recurrent state, shaped [B, 1, H].
-            context_kvs: Immutable target K/V pair per physical layer.
+            context_kvs: Immutable target K/V pair or paged attention
+                callback per physical layer.
             attention_masks: SDPA mask per attention window, including None
                 for full attention. Padding and trajectory visibility are
                 supplied by the caller rather than inferred from tensor values.
@@ -811,16 +815,24 @@ class LEagleDraftModel(nn.Module):
         workspace=None,
         *,
         prefix_in_workspace=False,
+        paged=None,
     ):
         """Batched rollout from projected target KV; synthetic KV is never promoted."""
         if len(context_kvs) != len(self.layers):
             raise ValueError("LEAGLE requires one context K/V pair per physical layer")
         batch = state.shape[0]
-        capacity = context_kvs[0][0].shape[-2]
-        positions = torch.arange(capacity, device=state.device)[None]
+        capacity = 0 if paged is not None else context_kvs[0][0].shape[-2]
+        positions = (
+            None
+            if paged is not None
+            else torch.arange(capacity, device=state.device)[None]
+        )
         context_positions = {}
         cropped_kvs = []
-        for layer, (key, value) in zip(self.layers, context_kvs):
+        for layer, (key, value) in zip(
+            self.layers, context_kvs if paged is None else ()
+        ):
+            assert positions is not None
             window = layer.self_attn.sliding_window
             if window not in context_positions:
                 context_positions[window] = (
@@ -879,6 +891,9 @@ class LEagleDraftModel(nn.Module):
                     prefix_mask = prefix_mask & (prefix > query - window)
                     draft_mask = draft_positions > query - window
                 masks[window] = torch.cat((prefix_mask, draft_mask), -1)[:, None, None]
+            if paged is not None:
+                cropped_kvs = paged(step)
+                masks[None] = None
             output = self(
                 token,
                 query,

@@ -5,6 +5,7 @@
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -40,9 +41,21 @@ class LEagleExecutionOptions:
 
 
 class LEagleExecution:
-    def __init__(self, model, context, max_tokens, tokens, options, *, dtype, device):
+    def __init__(
+        self,
+        model,
+        context,
+        max_tokens,
+        tokens,
+        options,
+        *,
+        dtype,
+        device,
+        paged_backend=None,
+    ):
         self.model, self.context, self.options = model, context, options
         self.tokens = tokens
+        self.paged_backend = paged_backend
         self.fast_dispatch = False
         self.flat_kv_update = None
         requests, self.capacity, width = context.values.shape
@@ -88,6 +101,14 @@ class LEagleExecution:
                 )
                 for layer in model.layers
             )
+
+        if paged_backend is not None:
+            model.validate_static_rollout()
+            self.new_kv = allocate_kv(1, max_tokens)
+            self.feature_buckets = capture_buckets(max_tokens)
+            self.update_buckets = capture_buckets(max_tokens)
+            self._init_pages(requests, sink_rows)
+            return
 
         # Only an unpadded batch covering the entire slot pool can append
         # scratch KV in place. Inactive slots can have longer live prefixes.
@@ -150,6 +171,103 @@ class LEagleExecution:
         self.feature_buckets = capture_buckets(max_tokens)
         self.update_buckets = capture_buckets(max_tokens)
 
+    def _init_pages(self, requests, sinks):
+        # Fixed private pages per runner slot. Never alias target cache pages.
+        page = 128
+        blocks = math.ceil((self.capacity + self.tokens) / page)
+        self.kv_stride = blocks * page
+        self.batch_buckets = capture_buckets(self.batch_capacity)
+        self.context_buckets = (self.capacity,)
+        self.share_prefix_kv = self.direct_prefix = False
+        self.physical_slots = None
+        self.workspace = None
+        device = self.features.device
+        self.page_ids = torch.arange(blocks, device=device, dtype=torch.int32)
+        self.offsets = torch.arange(
+            self.batch_capacity + 1, device=device, dtype=torch.int32
+        )
+        self.steps = torch.arange(self.tokens, device=device, dtype=torch.long)
+        # Padded rows use distinct short scratch ranges in the update sink.
+        # The update and rollout run in order and never read each other's sink.
+        pad_blocks = math.ceil((1 + self.tokens) / page)
+        sink_tokens = self.projected.size(0) + (sinks - 1) * (
+            self.kv_stride - self.capacity
+        )
+        self.num_pages = requests * blocks + max(
+            math.ceil(sink_tokens / page), self.batch_capacity * pad_blocks
+        )
+        self.pad_pages = requests * blocks + self.offsets[:-1] * pad_blocks
+
+        def allocate(layer):
+            a = layer.self_attn
+            shape = (self.num_pages, page, a.num_kv_heads, a.head_dim)
+            return tuple(self.features.new_zeros(shape) for _ in range(2))
+
+        self.pages = tuple(allocate(layer) for layer in self.model.layers)
+        self.prefix_storage = tuple(
+            tuple(
+                t[: requests * blocks].view(requests, self.kv_stride, *t.shape[2:])
+                for t in pair
+            )
+            for pair in self.pages
+        )
+        self.prefix_kv = tuple(
+            tuple(t[:, : self.capacity].transpose(1, 2) for t in pair)
+            for pair in self.prefix_storage
+        )
+        self._stage_capture_slots()
+
+    def _stage_capture_slots(self):
+        # Synthetic runs append beyond the longest possible verified prefix.
+        self.slots.copy_(self.offsets[:-1])
+        self.lengths.fill_(self.capacity)
+
+    def _paged_rollout(self, slots, lengths):
+        batch = slots.size(0)
+        blocks = self.page_ids.size(0)
+        first = torch.where(lengths > 0, slots.int() * blocks, self.pad_pages[:batch])
+        table = (first[:, None] + self.page_ids[None, :]).clamp_max_(self.num_pages - 1)
+        lengths = lengths.clamp_min(1)
+        state = self.context.values[slots, lengths - 1].unsqueeze(1)
+        positions = lengths[:, None] + self.steps[None, :]
+        writes = first.long()[:, None] * 128 + positions
+        seq = (positions + 1).T.contiguous().int()
+        offsets = self.offsets[: batch + 1]
+
+        def step_layers(step):
+            meta = self.paged_backend.prepare(seq[step], table, offsets)
+            return tuple(
+                partial(self._paged_attention, pair, writes, step, meta)
+                for pair in self.pages
+            )
+
+        return self.model.propose_cached(
+            state,
+            self.pages,
+            lengths,
+            self.anchor.index_select(0, slots),
+            self.tokens,
+            paged=step_layers,
+        )
+
+    def _paged_attention(self, pages, writes, step, meta, query, key, value, past):
+        # Recurrent layers share the verified prefix but each visit needs its
+        # own synthetic history. Restore only that short suffix on each visit.
+        present = None
+        if self.model._single_attention_visit:
+            indices = writes[:, step]
+        else:
+            if past is not None:
+                key = torch.cat((past[0], key), dim=2)
+                value = torch.cat((past[1], value), dim=2)
+            present = (key, value)
+            indices = writes[:, : step + 1]
+        indices = indices.reshape(-1).contiguous()
+        for dst, src in zip(pages, (key, value)):
+            self.paged_backend.write(dst, indices, src.transpose(1, 2).flatten(0, 1))
+        out = self.paged_backend.attend(query.squeeze(2).contiguous(), pages, meta)
+        return out, present
+
     def projection_forward(self, size):
         projected = self.model.project_context(self.features[:size])
         kv = (
@@ -179,6 +297,8 @@ class LEagleExecution:
     def prepare_flat_kv_update(self, scatter):
         """Resolve contiguous, head-major cache views once before capture."""
         self.flat_kv_update = None
+        if getattr(self, "paged_backend", None) is not None:
+            return False
         if (
             not callable(scatter)
             or not self.prefix_storage
@@ -245,6 +365,13 @@ class LEagleExecution:
         self.context_storage.index_put_(
             (slots, positions), self.projected.index_select(0, source)
         )
+        if self.paged_backend is not None:
+            indices = slots * self.kv_stride + positions
+            for pages, values in zip(self.pages, self.new_kv):
+                for dst, src in zip(pages, values):
+                    selected = src[0].transpose(0, 1).index_select(0, source)
+                    self.paged_backend.write(dst, indices, selected)
+            return self.update_metadata
         # Select once at capture time. At the full projection size there
         # are no source rows to skip and per-head indexing can cost more.
         if self.flat_kv_update is not None and size < self.projected.size(0):
@@ -389,6 +516,8 @@ class LEagleExecution:
     def rollout_forward(self, batch, capacity):
         lengths = self.lengths[:batch]
         slots = self.slots[:batch]
+        if self.paged_backend is not None:
+            return self._paged_rollout(slots, lengths)
         direct = self.direct_prefix and batch == self.batch_capacity
         # Full batches use physical order for all large tensors. Only the
         # small draft token output needs to return to scheduler order.
@@ -454,6 +583,7 @@ class LEagleExecution:
     @torch.inference_mode()
     def stage(self, slots, batch):
         device = self.slots.device
+        pad_length = 0 if self.paged_backend is not None else 1
         # update_batch validates that all active slots are distinct.
         lengths = (
             self.context.lengths
@@ -474,11 +604,11 @@ class LEagleExecution:
             array[0, :n] = slots
             array[1, :n] = lengths
             array[0, n:] = 0
-            array[1, n:] = 1
+            array[1, n:] = pad_length
             self.batch_metadata.copy_(meta, non_blocking=True)
             return
         padded_slots = slots + [0] * (batch - len(slots))
-        lengths = lengths + [1] * (batch - len(slots))
+        lengths = lengths + [pad_length] * (batch - len(slots))
         self.batch_metadata[:, :batch].copy_(
             torch.tensor([padded_slots, lengths], device=device)
         )
@@ -530,6 +660,9 @@ class LEagleExecution:
 
     @torch.inference_mode()
     def profile(self):
+        if self.paged_backend is not None:
+            self._stage_capture_slots()
+            self.stage_updates(self.update_padding, self.update_padding.shape[0])
         self.projection_forward(self.features.shape[0])
         self.update_forward(self.update_buckets[-1])
         self.rollout_forward(self.batch_capacity, self.capacity)
@@ -565,6 +698,8 @@ class LEagleOptimizedGraphRunner(CudaGraphManager):
         if not self.needs_capture():
             return
         state = self.execution
+        if state.paged_backend is not None:
+            state._stage_capture_slots()
         for size in reversed(state.feature_buckets):
             self.projections[size] = self.backend.capture(
                 lambda size=size: state.projection_forward(size)

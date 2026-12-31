@@ -971,10 +971,38 @@ def test_single_slot_prefix_across_bucket_changes(heads, loops, window, replay):
             assert torch.equal(old[:, :, : start + n], new[:, :, : start + n])
 
 
+class ReferencePagedDraft:
+    def prepare(self, lengths, table, offsets):
+        assert lengths.dtype == table.dtype == offsets.dtype == torch.int32
+        assert offsets.tolist() == list(range(lengths.numel() + 1))
+        return lengths, table
+
+    def write(self, dst, indices, src):
+        assert len(indices.unique()) == len(indices)
+        dst.flatten(0, 1).index_copy_(0, indices, src)
+
+    def attend(self, query, pages, meta):
+        lengths, table = meta
+        outputs = []
+        for q, row, n in zip(query, table, lengths.tolist()):
+            kv = []
+            for t in pages:
+                assert row.max() < len(t)
+                x = t.index_select(0, row).flatten(0, 1)[:n].transpose(0, 1)
+                kv.append(x.repeat_interleave(q.size(0) // x.size(0), dim=0))
+            outputs.append(
+                torch.nn.functional.scaled_dot_product_attention(
+                    q[:, None], *kv
+                ).squeeze(1)
+            )
+        return torch.stack(outputs)
+
+
+@pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("heads,loops", [(1, 1), (2, 2)])
 @torch.inference_mode()
-def test_multi_slot_prefix_replay_and_partial_batches(replay, heads, loops):
+def test_multi_slot_prefix_replay_and_partial_batches(replay, heads, loops, paged):
     config = architecture(1, loops)
     config["transformer_layer_config"]["num_key_value_heads"] = heads
     opts = dict(dtype=torch.bfloat16, device="cpu")
@@ -990,15 +1018,23 @@ def test_multi_slot_prefix_replay_and_partial_batches(replay, heads, loops):
             execution_module.LEagleExecutionOptions(
                 share_prefix_kv=share, extra_context_buckets=[141]
             ),
+            paged_backend=ReferencePagedDraft() if share and paged else None,
             **opts,
         )
 
     baseline, state = make_state(False), make_state(True)
-    assert state.share_prefix_kv
-    assert state.batch_buckets == (1, 2, 4, 5, 6)
+    if paged:
+        assert state.context_buckets == (144,)
+        assert state.batch_buckets == (1, 2, 4, 6)
+    else:
+        assert state.share_prefix_kv
+        assert state.batch_buckets == (1, 2, 4, 5, 6)
     state.fast_dispatch = replay
-    assert state.prepare_flat_kv_update(
-        lambda target, rows, values: target.index_copy_(0, rows.flatten(), values)
+    assert (
+        state.prepare_flat_kv_update(
+            lambda target, rows, values: target.index_copy_(0, rows.flatten(), values)
+        )
+        is not paged
     )
     manager = None
     if replay:

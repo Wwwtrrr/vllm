@@ -132,6 +132,9 @@ class LEagleSpeculator(DraftModelSpeculator):
                 vllm_config=draft_config, model_config=self.draft_model_config
             )
 
+    def create_paged_draft_backend(self):
+        raise ValueError("leagle_draft_paged_fa3 requires the Ascend V2 runner")
+
     def load_model(self, target_model):
         self.model = self.load_draft_model(target_model, set()).eval()
         self.model.configure_output_head(
@@ -155,6 +158,16 @@ class LEagleSpeculator(DraftModelSpeculator):
             grouped_decode=(self.full_draft and self.device.type == "npu")
             or (self._long_npu_context and options.share_prefix_kv),
         )
+        paged = None
+        if getattr(self.speculative_config, "leagle_draft_paged_fa3", False):
+            if not options.reuse_context_kv or not options.static_draft_kv:
+                raise ValueError("Paged LEAGLE requires context reuse and static KV")
+            if any(
+                layer.self_attn.sliding_window is not None
+                for layer in self.model.layers
+            ):
+                raise ValueError("Paged LEAGLE requires full attention in draft layers")
+            paged = self.create_paged_draft_backend()
         if options.optimized_executor:
             self.execution = LEagleExecution(
                 self.model,
@@ -162,10 +175,16 @@ class LEagleSpeculator(DraftModelSpeculator):
                 self.max_num_tokens,
                 self.num_speculative_steps,
                 options,
+                paged_backend=paged,
                 dtype=self.dtype,
                 device=self.device,
             )
-            if options.share_prefix_kv or options.extra_context_buckets:
+            if paged is not None:
+                logger.info(
+                    "LEAGLE draft paged FA3 enabled, page_size=128, batch_buckets=%s",
+                    self.execution.batch_buckets,
+                )
+            elif options.share_prefix_kv or options.extra_context_buckets:
                 logger.info(
                     "LEAGLE draft direct_prefix=%s, shared_workspace=%s, "
                     "direct_batch=%s, batch_buckets=%s, context_buckets=%s",
