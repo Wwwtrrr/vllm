@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 logger = init_logger(__name__)
 
 
-def validate_leagle_runtime(config, *, validate_transfer=None):
+def validate_leagle_runtime(config):
     spec = config.speculative_config
     parallel = config.parallel_config
     model_config = config.model_config
@@ -71,9 +71,7 @@ def validate_leagle_runtime(config, *, validate_transfer=None):
     if config.cache_config.enable_prefix_caching:
         raise ValueError("LEAGLE requires --no-enable-prefix-caching")
     if getattr(config, "kv_transfer_config", None) is not None:
-        if validate_transfer is None:
-            raise ValueError("LEAGLE does not support remote KV transfer")
-        validate_transfer(config)
+        raise ValueError("LEAGLE does not support remote KV transfer")
     if getattr(config, "lora_config", None) is not None:
         raise ValueError("LEAGLE does not support target LoRA adapters")
     if getattr(config, "watermark_config", None) is not None:
@@ -102,12 +100,9 @@ def validate_leagle_runtime(config, *, validate_transfer=None):
 
 class LEagleSpeculator(DraftModelSpeculator):
     _in_pre_capture_warmup = False
-    validate_transfer = None
-    supports_rank_local_pd = False
-    pd_context = None
 
     def __init__(self, vllm_config, device):
-        validate_leagle_runtime(vllm_config, validate_transfer=self.validate_transfer)
+        validate_leagle_runtime(vllm_config)
         super().__init__(vllm_config, device)
         self.draft_attn_layer_names: set[str] = set()
         self.attn_groups = []
@@ -144,16 +139,6 @@ class LEagleSpeculator(DraftModelSpeculator):
             rerank=getattr(self.speculative_config, "leagle_candidate_rerank", None),
         )
         self.configure_lm_head_quantization()
-        if self.vllm_config.kv_transfer_config is not None:
-            from vllm.v1.worker.gpu.spec_decode.leagle.pd import LEaglePDContext
-
-            self.pd_context = LEaglePDContext.register(self.vllm_config, self.model)
-            if self.pd_context.transfer_draft_kv and not self.supports_rank_local_pd:
-                raise ValueError(
-                    "LEAGLE PD draft KV requires an adapter with rank-local transfer"
-                )
-            self.cache_only_layer_names = {self.pd_context.layer.layer_name}
-            self.draft_attn_layer_names.update(self.cache_only_layer_names)
         options = self.execution_options
         self.model.configure_inference(
             fused_projections=options.fused_projections,
@@ -214,12 +199,6 @@ class LEagleSpeculator(DraftModelSpeculator):
         self.block_tables = block_tables
         self.target_input_buffers = target_input_buffers
         self.target_attn_groups = target_attn_groups
-        if self.pd_context is not None:
-            self.pd_context.bind(kv_cache_config, block_tables)
-
-    def add_request(self, req_index, new_req_data):
-        if self.pd_context is not None:
-            self.pd_context.add_request(req_index, new_req_data, self.context)
 
     def init_cudagraph_manager(self, cudagraph_mode):
         if not self.full_draft:
@@ -410,13 +389,7 @@ class LEagleSpeculator(DraftModelSpeculator):
                 )
                 result[row, :count].copy_(tokens[0])
         if execution is not None:
-            pd = self.pd_context
-            if pd is not None and not pd.is_producer:
-                pd.restore(updates, execution)
             execution.update_batch(updates, self.graph_runner if full_draft else None)
-            if pd is not None and pd.is_producer:
-                # Even K=0 chunked prefill must publish before finalize_step().
-                pd.publish(updates, execution)
             return execution.propose(
                 active,
                 last_sampled,

@@ -680,11 +680,9 @@ class MLAAttentionSpec(AttentionSpec):
 
 @dataclass(frozen=True, kw_only=True)
 class HiddenStateCacheSpec(MLAAttentionSpec):
-    """A cache-only layer storing one tensor per token."""
+    """Marker for hidden-state cache layers used by extract_hidden_states."""
 
-    # Hidden states are normally identical on all TP ranks. A packed tensor
-    # of local KV heads must instead be pulled from the matching producer rank.
-    tp_replicated: bool = True
+    pass
 
 
 @dataclass(frozen=True)
