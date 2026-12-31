@@ -295,9 +295,18 @@ the window and masks it using absolute token positions. Full-attention layers us
 the entire visible prefix. A layer visited once per draft step appends its draft
 K/V directly to the static attention workspace.
 
-Two optional `speculative_config` settings target long contexts. Both are off
-by default. To compare them, first enable sharing alone and then add a bucket
-near the input length plus the expected output length.
+On Ascend, `leagle_share_prefix_kv` defaults to automatic sharing when
+`max_model_len >= 32768`. This threshold uses the configured limit, including
+when the current prompt is shorter. Set it to `False` for a baseline with
+separate storage. Check `shared_workspace` in the startup log to confirm
+whether the model is eligible. Other platforms default to separate storage.
+
+With sharing requested and context reuse enabled, eager rollouts above 4096
+tokens round the longest live prefix up to a multiple of 128, capped at the
+next configured bucket. Long-context Ascend eager drafts also use grouped
+attention for eligible BF16 single-token queries. FULL replay still requires
+captured shapes. To limit graph padding, add a bucket near the input length
+plus the expected output length.
 
 ```python
 speculative_config.update(

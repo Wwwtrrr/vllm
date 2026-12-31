@@ -113,8 +113,9 @@ class LEagleSpeculator(DraftModelSpeculator):
         self.graph_inputs = None
         self.graph_runner = None
         self.execution = None
+        self._long_npu_context = device.type == "npu" and self.max_model_len >= 32768
         self.execution_options = LEagleExecutionOptions.from_config(
-            self.speculative_config
+            self.speculative_config, long_npu_context=self._long_npu_context
         )
         self.context = LEagleContext(
             self.max_num_reqs,
@@ -151,7 +152,8 @@ class LEagleSpeculator(DraftModelSpeculator):
                 if options.fused_swiglu and options.fused_projections
                 else None
             ),
-            grouped_decode=self.full_draft and self.device.type == "npu",
+            grouped_decode=(self.full_draft and self.device.type == "npu")
+            or (self._long_npu_context and options.share_prefix_kv),
         )
         if options.optimized_executor:
             self.execution = LEagleExecution(

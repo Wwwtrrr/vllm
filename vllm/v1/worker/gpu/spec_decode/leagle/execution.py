@@ -25,13 +25,14 @@ class LEagleExecutionOptions:
     extra_context_buckets: list[int] | None = None
 
     @classmethod
-    def from_config(cls, config):
-        return cls(
-            **{
-                name: getattr(config, "leagle_" + name, field.default)
-                for name, field in cls.__dataclass_fields__.items()
-            }
-        )
+    def from_config(cls, config, *, long_npu_context=False):
+        values = {
+            name: getattr(config, "leagle_" + name, field.default)
+            for name, field in cls.__dataclass_fields__.items()
+        }
+        if values["share_prefix_kv"] is None:
+            values["share_prefix_kv"] = long_npu_context
+        return cls(**values)
 
     @property
     def optimized_executor(self):
@@ -91,7 +92,7 @@ class LEagleExecution:
         # Only an unpadded batch covering the entire slot pool can append
         # scratch KV in place. Inactive slots can have longer live prefixes.
         eligible = (
-            options.share_prefix_kv
+            bool(options.share_prefix_kv)
             and self.batch_capacity == requests
             and options.reuse_context_kv
             and options.static_draft_kv
@@ -494,9 +495,8 @@ class LEagleExecution:
             group = active[begin : begin + size]
             slots = [slot for _, slot in group]
             batch = LEagleOptimizedGraphRunner.bucket(self.batch_buckets, len(slots))
-            capacity = LEagleOptimizedGraphRunner.bucket(
-                self.context_buckets, max(self.context.lengths[slot] for slot in slots)
-            )
+            length = max(self.context.lengths[slot] for slot in slots)
+            capacity = self.rollout_capacity(length, graphs is not None)
             self.stage(slots, batch)
             tokens = (
                 graphs.rollout(batch, capacity)
@@ -514,6 +514,19 @@ class LEagleExecution:
             for index, (row, _) in enumerate(group):
                 result[row, :count].copy_(tokens[index, :count])
         return result
+
+    def rollout_capacity(self, length, replay):
+        # Eager can use a smaller shape. Bound shape churn while avoiding a
+        # near doubling of the attention span just above a power of two.
+        bucket = LEagleOptimizedGraphRunner.bucket(self.context_buckets, length)
+        if (
+            not replay
+            and self.options.reuse_context_kv
+            and self.options.share_prefix_kv
+            and length > 4096
+        ):
+            return min(bucket, ((length + 127) // 128) * 128)
+        return bucket
 
     @torch.inference_mode()
     def profile(self):

@@ -858,6 +858,57 @@ def test_optimized_serving_matches_reference_across_requests_and_rounds(
         assert len(projected_sizes) == 4
 
 
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("setting", [None, False, True])
+def test_leagle_prefix_sharing_auto(auto, setting):
+    options = execution_module.LEagleExecutionOptions.from_config(
+        SimpleNamespace(leagle_share_prefix_kv=setting), long_npu_context=auto
+    )
+    assert options.share_prefix_kv is (auto if setting is None else setting)
+
+
+@torch.inference_mode()
+def test_long_eager_rollout_keeps_graph_buckets_and_matches_padded_drafts():
+    opts = dict(dtype=torch.bfloat16, device="cpu")
+    model = make_model(architecture(1, 1, window=None)).to(**opts)
+    state = execution_module.LEagleExecution(
+        model,
+        context_module.LEagleContext(1, 8192, 16, **opts),
+        16,
+        7,
+        execution_module.LEagleExecutionOptions(share_prefix_kv=True),
+        **opts,
+    )
+    assert state.rollout_capacity(4097, False) == 4224
+    assert state.rollout_capacity(4097, True) == 8192
+    assert state.rollout_capacity(8192, False) == 8192
+    state.context.lengths[0] = 4097
+    state.context.values.normal_()
+    for pair in state.prefix_kv:
+        for tensor in pair:
+            tensor.normal_()
+    state.stage([0], 1)
+    state.anchor.fill_(3)
+    expected = state.rollout_forward(1, 8192)
+    model.configure_inference(grouped_decode=True)
+    actual = state.rollout_forward(1, state.rollout_capacity(4097, False))
+    assert torch.equal(expected, actual)
+    state.context_buckets = (4096, 4100, 8192)
+    assert state.rollout_capacity(4097, False) == 4100
+    assert state.rollout_capacity(4097, True) == 4100
+
+
+@pytest.mark.parametrize("share,expected", [(False, 131072), (True, 65664)])
+def test_leagle_64k_boundary_respects_opt_out_and_capture(share, expected):
+    state = execution_module.LEagleExecution.__new__(execution_module.LEagleExecution)
+    state.options = execution_module.LEagleExecutionOptions(share_prefix_kv=share)
+    state.context_buckets = (32768, 65536, 131072)
+    assert state.rollout_capacity(65537, False) == expected
+    assert state.rollout_capacity(65537, True) == 131072
+    with pytest.raises(ValueError, match="exceeds"):
+        state.rollout_capacity(131073, False)
+
+
 @pytest.mark.parametrize("heads,loops,window", [(1, 1, None), (2, 2, None), (1, 1, 16)])
 @pytest.mark.parametrize("replay", [False, True])
 @torch.inference_mode()
