@@ -79,6 +79,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.phased_scheduler import PhasedScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -3955,6 +3956,62 @@ def _model_output(scheduler, output, sampled):
             pooler_output=[],
         ),
     )
+
+
+@pytest.mark.parametrize("short_len", [20, 64])
+def test_phased_scheduler_preserves_drafts_until_batch_prefilled(short_len):
+    scheduler = create_scheduler(
+        scheduler_cls=PhasedScheduler,
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        num_speculative_tokens=3,
+    )
+    short = create_requests(1, num_tokens=short_len, req_ids=["s"])[0]
+    long = create_requests(1, num_tokens=97, req_ids=["l"])[0]
+    scheduler.add_request(short)
+    scheduler.add_request(long)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens["s"] == short_len
+    _model_output(scheduler, first, [[100]] + ([[]] if short_len < 64 else []))
+    scheduler.update_draft_token_ids(DraftTokenIds(["s"], [[1, 2, 3]]))
+
+    remaining = 97 - (64 - short_len)
+    while remaining:
+        chunk = scheduler.schedule(throttle_prefills=True)
+        assert chunk.num_scheduled_tokens == {"l": min(64, remaining)}
+        remaining -= min(64, remaining)
+        _model_output(scheduler, chunk, [[]] if remaining else [[101]])
+    scheduler.update_draft_token_ids(DraftTokenIds(["l"], [[4, 5, 6]]))
+    decode = scheduler.schedule()
+    assert decode.num_scheduled_tokens == {"s": 4, "l": 4}
+    assert decode.scheduled_spec_decode_tokens == {"s": [1, 2, 3], "l": [4, 5, 6]}
+
+
+def test_phased_scheduler_drains_batch_before_refilling():
+    scheduler = create_scheduler(scheduler_cls=PhasedScheduler, max_num_seqs=2)
+    for i, limit in enumerate((2, 3, 2)):
+        req = create_requests(1, req_ids=[str(i)], max_tokens=limit)[0]
+        scheduler.add_request(req)
+
+    for expected in ({"0": 10, "1": 10}, {"0": 1, "1": 1}, {"1": 1}, {"2": 10}):
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens == expected
+        _model_output(scheduler, out, [[100] for _ in expected])
+
+
+def test_phased_scheduler_drains_smaller_batch_on_kv_pressure():
+    # Three usable blocks fit one 20-token prompt plus decode, but not two.
+    scheduler = create_scheduler(
+        scheduler_cls=PhasedScheduler, max_num_seqs=2, num_blocks=4, block_size=16
+    )
+    for req in create_requests(2, num_tokens=20, max_tokens=2):
+        scheduler.add_request(req)
+    for expected in ({"0": 20}, {"0": 1}, {"1": 20}, {"1": 1}):
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens == expected
+        _model_output(scheduler, out, [[100]])
+    assert not scheduler.has_unfinished_requests()
 
 
 def test_spec_decode_padding_first_decode_step():
